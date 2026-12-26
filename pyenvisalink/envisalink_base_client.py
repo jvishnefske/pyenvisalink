@@ -1,13 +1,8 @@
 import asyncio
-import async_timeout
-import threading
 import logging
 import re
-from pyenvisalink import AlarmState
 
 _LOGGER = logging.getLogger(__name__)
-
-from asyncio import ensure_future
 
 class EnvisalinkClient(asyncio.Protocol):
     """Abstract base class for the envisalink TPI client."""
@@ -27,15 +22,25 @@ class EnvisalinkClient(asyncio.Protocol):
         self._transport = None
         self._shutdown = False
         self._cachedCode = None
+        # Strong references to the tasks we start: the event loop only keeps
+        # weak ones, so an unreferenced task can be garbage-collected mid-run.
+        self._background_tasks = set()
+
+    def _schedule(self, coro):
+        """Run a coroutine as a task on our event loop and keep it alive until it finishes."""
+        task = asyncio.ensure_future(coro, loop=self._eventLoop)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
 
     def start(self):
         """Public method for initiating connectivity with the envisalink."""
         self._shutdown = False
-        ensure_future(self.connect(), loop=self._eventLoop)
-        ensure_future(self.keep_alive(), loop=self._eventLoop)
+        self._schedule(self.connect())
+        self._schedule(self.keep_alive())
 
         if self._alarmPanel.zone_timer_interval > 0:
-            ensure_future(self.periodic_zone_timer_dump(), loop=self._eventLoop)
+            self._schedule(self.periodic_zone_timer_dump())
 
         if self._ownLoop:
             _LOGGER.info("Starting up our own event loop.")
@@ -58,10 +63,10 @@ class EnvisalinkClient(asyncio.Protocol):
         """Internal method for making the physical connection."""
         _LOGGER.info(str.format("Started to connect to Envisalink... at {0}:{1}", self._alarmPanel.host, self._alarmPanel.port))
         try:
-            async with async_timeout.timeout(self._alarmPanel.connection_timeout, loop=self._eventLoop):
-                coro = self._eventLoop.create_connection(lambda: self, self._alarmPanel.host, self._alarmPanel.port)
-                await coro
-        except:
+            await asyncio.wait_for(
+                self._eventLoop.create_connection(lambda: self, self._alarmPanel.host, self._alarmPanel.port),
+                timeout=self._alarmPanel.connection_timeout)
+        except OSError:  # includes TimeoutError from wait_for
             self.handle_connect_failure()
 
     def connection_made(self, transport):
@@ -74,7 +79,7 @@ class EnvisalinkClient(asyncio.Protocol):
         self._loggedin = False
         if not self._shutdown:
             _LOGGER.error('The server closed the connection. Reconnecting...')
-            ensure_future(self.reconnect(30), loop=self._eventLoop)
+            self._schedule(self.reconnect(30))
 
     async def reconnect(self, delay):
         """Internal method for reconnecting."""
@@ -105,7 +110,7 @@ class EnvisalinkClient(asyncio.Protocol):
             _LOGGER.error(str.format('Failed to write to the stream. Reconnecting. ({0}) ', err))
             self._loggedin = False
             if not self._shutdown:
-                ensure_future(self.reconnect(30), loop=self._eventLoop)
+                self._schedule(self.reconnect(30))
 
     def send_command(self, code, data):
         """Used to send a properly formatted command to the envisalink"""
@@ -157,39 +162,49 @@ class EnvisalinkClient(asyncio.Protocol):
         
     def data_received(self, data):
         """asyncio callback for any data recieved from the envisalink."""
-        if data != '':
+        if not data:
+            return
+        try:
+            fullData = data.decode('ascii').strip()
+        except UnicodeDecodeError:
+            _LOGGER.error('Received invalid message. Skipping.')
+            return
+        _LOGGER.debug('----------------------------------------')
+        _LOGGER.debug(str.format('RX < {0}', fullData))
+
+        for line in str.split(fullData, '\r\n'):
+            self._dispatch(line)
+            _LOGGER.debug('----------------------------------------')
+
+    def _dispatch(self, line):
+        """Run the handler and then the panel callback for one line from the envisalink.
+
+        The envisalink is a network peer: a line it sends that a handler can't
+        make sense of is logged and dropped. Raising here would make asyncio
+        tear down the connection.
+        """
+        cmd = self.parseHandler(line)
+        if not cmd:
+            return
+
+        result = ''
+        handler_func = getattr(self, cmd.get('handler', ''), None)
+        if handler_func is None:
+            _LOGGER.debug(str.format("No handler configured for evl command {0}.", cmd['code']))
+        else:
+            _LOGGER.debug(str.format('calling handler: {0} for code: {1} with data: {2}', cmd['handler'], cmd['code'], cmd['data']))
             try:
-                fullData = data.decode('ascii').strip()
-                cmd = {}
-                result = ''
-                _LOGGER.debug('----------------------------------------')
-                _LOGGER.debug(str.format('RX < {0}', fullData))
-                lines = str.split(fullData, '\r\n')
-            except:
-                _LOGGER.error('Received invalid message. Skipping.')
+                result = handler_func(cmd['code'], cmd['data'])
+            except (ValueError, IndexError, KeyError):
+                _LOGGER.exception("Ignoring malformed data from the envisalink for code %s", cmd['code'])
                 return
 
-            for line in lines:
-                cmd = self.parseHandler(line)
-            
-                try:
-                    _LOGGER.debug(str.format('calling handler: {0} for code: {1} with data: {2}', cmd['handler'], cmd['code'], cmd['data']))
-                    handlerFunc = getattr(self, cmd['handler'])
-                    result = handlerFunc(cmd['code'], cmd['data'])
-    
-                except (AttributeError, TypeError, KeyError) as err:
-                    _LOGGER.debug("No handler configured for evl command.")
-                    _LOGGER.debug(str.format("KeyError: {0}", err))
-            
-                try:
-                    _LOGGER.debug(str.format('Invoking callback: {0}', cmd['callback']))
-                    callbackFunc = getattr(self._alarmPanel, cmd['callback'])
-                    callbackFunc(result)
-    
-                except (AttributeError, TypeError, KeyError) as err:
-                    _LOGGER.debug("No callback configured for evl command.")
-
-                _LOGGER.debug('----------------------------------------')
+        callback_func = getattr(self._alarmPanel, cmd.get('callback', ''), None)
+        if callback_func is None:
+            _LOGGER.debug("No callback configured for evl command.")
+        else:
+            _LOGGER.debug(str.format('Invoking callback: {0}', cmd['callback']))
+            callback_func(result)
 
     def convertZoneDump(self, theString):
         """Interpret the zone dump result, and convert to readable times."""
@@ -246,7 +261,7 @@ class EnvisalinkClient(asyncio.Protocol):
         if not self._shutdown:
             _LOGGER.error('Unable to connect to envisalink. Reconnecting...')
             self._alarmPanel._loginTimeoutCallback(False)
-            ensure_future(self.reconnect(30), loop=self._eventLoop)
+            self._schedule(self.reconnect(30))
 
     def handle_keypad_update(self, code, data):
         """Handler for when the envisalink wishes to send us a keypad update."""
