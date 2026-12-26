@@ -8,6 +8,14 @@ from pyenvisalink.dsc_envisalinkdefs import *
 
 _LOGGER = logging.getLogger(__name__)
 
+# Data of the 505 login response: what the envisalink is telling us.
+_LOGIN_RESULTS = {
+    '3': 'login',
+    '2': 'login_timeout',
+    '1': 'login_success',
+    '0': 'login_failure',
+}
+
 class DSCClient(EnvisalinkClient):
     """Represents a dsc alarm client."""
 
@@ -39,14 +47,14 @@ class DSCClient(EnvisalinkClient):
         while not self._shutdown:
             if self._loggedin:
                 self.send_command(evl_Commands['KeepAlive'], '')
-            await asyncio.sleep(self._alarmPanel.keepalive_interval, loop=self._eventLoop)
+            await asyncio.sleep(self._alarmPanel.keepalive_interval)
 
     async def periodic_zone_timer_dump(self):
         """Used to periodically get the zone timers to make sure our zones are updated."""
         while not self._shutdown:
             if self._loggedin:
                 self.dump_zone_timers()
-            await asyncio.sleep(self._alarmPanel.zone_timer_interval, loop=self._eventLoop)
+            await asyncio.sleep(self._alarmPanel.zone_timer_interval)
 
     def arm_stay_partition(self, code, partitionNumber):
         """Public method to arm/stay a partition."""
@@ -86,7 +94,7 @@ class DSCClient(EnvisalinkClient):
         cmd = {}
         dataoffset = 0
         if rawInput != '':
-            if re.match('\d\d:\d\d:\d\d\s', rawInput):
+            if re.match(r'\d\d:\d\d:\d\d\s', rawInput):
                 dataoffset = dataoffset + 9
             code = rawInput[dataoffset:dataoffset+3]
             cmd['code'] = code
@@ -95,15 +103,7 @@ class DSCClient(EnvisalinkClient):
             try:
                 #Interpret the login command further to see what our handler is.
                 if evl_ResponseTypes[code]['handler'] == 'login':
-                    if cmd['data'] == '3':
-                      handler = 'login'
-                    elif cmd['data'] == '2':
-                      handler = 'login_timeout'
-                    elif cmd['data'] == '1':
-                      handler = 'login_success'
-                    elif cmd['data'] == '0':
-                      handler = 'login_failure'
-
+                    handler = _LOGIN_RESULTS[cmd['data']]
                     cmd['handler'] = "handle_%s" % handler
                     cmd['callback'] = "callback_%s" % handler
 
