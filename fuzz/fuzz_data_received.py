@@ -19,7 +19,7 @@ import sys
 import atheris
 
 with atheris.instrument_imports():
-    from pyenvisalink import EnvisalinkAlarmPanel, DSCClient, HoneywellClient
+    from pyenvisalink import DSCClient, EnvisalinkAlarmPanel, HoneywellClient
 
 logging.disable(logging.CRITICAL)
 LOOP = asyncio.new_event_loop()
@@ -33,6 +33,7 @@ class FakeTransport:
         self.written.append(data)
 
     def close(self):
+        # Nothing to release: the fake holds no socket.
         pass
 
 
@@ -49,7 +50,7 @@ def make_client(selector):
     return panel, client, transport
 
 
-def TestOneInput(data):
+def test_one_input(data):
     if not data:
         return
     panel, client, transport = make_client(data[0])
@@ -65,11 +66,11 @@ def TestOneInput(data):
     for out in transport.written:
         out.decode('ascii')
         if not out.endswith(b'\r\n'):
-            raise AssertionError('unterminated write %r' % out)
+            raise AssertionError(f'unterminated write {out!r}')
 
 
 def main():
-    atheris.Setup(sys.argv, TestOneInput)
+    atheris.Setup(sys.argv, test_one_input)
     atheris.Fuzz()
 
 

@@ -66,7 +66,7 @@ class EnvisalinkClient(asyncio.Protocol):
             await asyncio.wait_for(
                 self._eventLoop.create_connection(lambda: self, self._alarmPanel.host, self._alarmPanel.port),
                 timeout=self._alarmPanel.connection_timeout)
-        except (OSError, asyncio.TimeoutError):
+        except OSError:  # includes TimeoutError from wait_for
             self.handle_connect_failure()
 
     def connection_made(self, transport):
@@ -188,23 +188,23 @@ class EnvisalinkClient(asyncio.Protocol):
             return
 
         result = ''
-        handlerFunc = getattr(self, cmd.get('handler', ''), None)
-        if handlerFunc is None:
+        handler_func = getattr(self, cmd.get('handler', ''), None)
+        if handler_func is None:
             _LOGGER.debug(str.format("No handler configured for evl command {0}.", cmd['code']))
         else:
             _LOGGER.debug(str.format('calling handler: {0} for code: {1} with data: {2}', cmd['handler'], cmd['code'], cmd['data']))
             try:
-                result = handlerFunc(cmd['code'], cmd['data'])
-            except (ValueError, IndexError, KeyError) as err:
-                _LOGGER.error(str.format("Ignoring malformed data from the envisalink for code {0}: {1!r}", cmd['code'], err))
+                result = handler_func(cmd['code'], cmd['data'])
+            except (ValueError, IndexError, KeyError):
+                _LOGGER.exception("Ignoring malformed data from the envisalink for code %s", cmd['code'])
                 return
 
-        callbackFunc = getattr(self._alarmPanel, cmd.get('callback', ''), None)
-        if callbackFunc is None:
+        callback_func = getattr(self._alarmPanel, cmd.get('callback', ''), None)
+        if callback_func is None:
             _LOGGER.debug("No callback configured for evl command.")
         else:
             _LOGGER.debug(str.format('Invoking callback: {0}', cmd['callback']))
-            callbackFunc(result)
+            callback_func(result)
 
     def convertZoneDump(self, theString):
         """Interpret the zone dump result, and convert to readable times."""

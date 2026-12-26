@@ -9,7 +9,7 @@ from pyenvisalink import DSCClient, EnvisalinkAlarmPanel, HoneywellClient
 def dsc_frame(code, data=''):
     """One DSC TPI line: code, data, two-digit hex checksum, CRLF."""
     body = code + data
-    return (body + ('%02X' % sum(map(ord, body)))[-2:] + '\r\n').encode('ascii')
+    return (body + f'{sum(map(ord, body)):02X}'[-2:] + '\r\n').encode('ascii')
 
 
 class FakeTransport:
@@ -25,6 +25,12 @@ class FakeTransport:
 
     def close(self):
         self.closed = True
+
+
+def stop_after_first_write(client, transport):
+    """Log the client in and shut it down as soon as it writes once."""
+    client._loggedin = True
+    transport._on_write = lambda: setattr(client, '_shutdown', True)
 
 
 class ClientTestCase(unittest.TestCase):
@@ -46,19 +52,16 @@ class ClientTestCase(unittest.TestCase):
         self.loop.run_until_complete(asyncio.sleep(0))
         self.loop.close()
 
-    def stop_after_first_write(self):
-        self.client._loggedin = True
-        self.transport._on_write = lambda: setattr(self.client, '_shutdown', True)
 
 
 class HoneywellTimers(ClientTestCase):
     def test_keep_alive_sends_poll(self):
-        self.stop_after_first_write()
+        stop_after_first_write(self.client, self.transport)
         self.loop.run_until_complete(asyncio.wait_for(self.client.keep_alive(), 5))
         self.assertEqual(self.transport.written, [b'^00,$\r\n'])
 
     def test_periodic_zone_timer_dump_requests_dump(self):
-        self.stop_after_first_write()
+        stop_after_first_write(self.client, self.transport)
         self.loop.run_until_complete(asyncio.wait_for(self.client.periodic_zone_timer_dump(), 5))
         self.assertEqual(self.transport.written, [b'^02,$\r\n'])
 
@@ -68,12 +71,12 @@ class DSCTimers(ClientTestCase):
     client_class = DSCClient
 
     def test_keep_alive_sends_poll(self):
-        self.stop_after_first_write()
+        stop_after_first_write(self.client, self.transport)
         self.loop.run_until_complete(asyncio.wait_for(self.client.keep_alive(), 5))
         self.assertEqual(self.transport.written, [dsc_frame('000')])
 
     def test_periodic_zone_timer_dump_requests_dump(self):
-        self.stop_after_first_write()
+        stop_after_first_write(self.client, self.transport)
         self.loop.run_until_complete(asyncio.wait_for(self.client.periodic_zone_timer_dump(), 5))
         self.assertEqual(self.transport.written, [dsc_frame('008')])
 

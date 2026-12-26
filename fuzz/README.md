@@ -17,9 +17,8 @@ envisalink version (bit 1: 4, else 3) and whether the session is logged in
 
 ```bash
 python3 -m pip install atheris
-python3 -m pip install -e .
 mkdir -p corpus-work/data_received
-python3 fuzz/fuzz_data_received.py corpus-work/data_received fuzz/corpus/data_received \
+PYTHONPATH=. python3 fuzz/fuzz_data_received.py corpus-work/data_received fuzz/corpus/data_received \
   -dict=fuzz/data_received.dict -max_total_time=60
 ```
 
