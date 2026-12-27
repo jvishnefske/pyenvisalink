@@ -396,8 +396,9 @@ class AbstractClient(unittest.TestCase):
                     getattr(client, name)(*args)
         for name in ('keep_alive', 'periodic_zone_timer_dump'):
             with self.subTest(name=name):
+                coroutine = getattr(client, name)()
                 with self.assertRaises(NotImplementedError):
-                    loop.run_until_complete(getattr(client, name)())
+                    loop.run_until_complete(coroutine)
         loop.close()
 
 
