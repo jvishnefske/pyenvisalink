@@ -19,3 +19,7 @@ todo
 
 __pycache__
 corpus-work/
+# Coverage output
+.coverage
+coverage.xml
+htmlcov/
