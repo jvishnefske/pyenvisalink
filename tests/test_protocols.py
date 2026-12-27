@@ -281,6 +281,11 @@ class Connection(unittest.TestCase):
             received.append(await reader.readline())
             writer.write(b'OK\r\n')
             await writer.drain()
+            # Hold the connection until the client hangs up, then close our side, so the
+            # server can finish closing (Server.wait_closed waits for its connections).
+            await reader.read()
+            writer.close()
+            await writer.wait_closed()
 
         async def scenario():
             server = await asyncio.start_server(envisalink, '127.0.0.1', 0)
