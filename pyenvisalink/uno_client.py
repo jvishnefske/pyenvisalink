@@ -46,7 +46,8 @@ class UnoClient(HoneywellClient):
         num_bytes = len(data)
         idx = 0
         while idx < num_bytes:
-            byte = int(data[idx : idx + 2], 16)
+            end = idx + 2
+            byte = int(data[idx:end], 16)
             idx += 2
             for bit in range(8):
                 faulted = byte & (1 << bit) != 0
@@ -72,7 +73,9 @@ class UnoClient(HoneywellClient):
         partition_updates = []
         for currentIndex in range(0, 8):
             partitionNumber = currentIndex + 1
-            partitionStateCode = data[currentIndex * 2 : (currentIndex * 2) + 2]
+            start = currentIndex * 2
+            end = start + 2
+            partitionStateCode = data[start:end]
             partitionState = evl_Partition_Status_Codes.get(str(partitionStateCode))
             if not partitionState:
                 _LOGGER.warning(
@@ -105,7 +108,8 @@ class UnoClient(HoneywellClient):
         num_bytes = len(data)
         idx = 0
         while idx < num_bytes:
-            byte = int(data[idx : idx + 2], 16)
+            end = idx + 2
+            byte = int(data[idx:end], 16)
             idx += 2
             for bit in range(8):
                 bypassed = byte & (1 << bit) != 0
@@ -146,7 +150,9 @@ class UnoClient(HoneywellClient):
         partition_updates = []
         for currentIndex in range(0, 8):
             partitionNumber = currentIndex + 1
-            troubleCode = data[currentIndex * 2 : (currentIndex * 2) + 2]
+            start = currentIndex * 2
+            end = start + 2
+            troubleCode = data[start:end]
             flags = MajorTrouble_Flags()
             flags.asByte = int(troubleCode, 16)
 

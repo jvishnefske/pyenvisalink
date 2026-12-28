@@ -51,7 +51,7 @@ jobs:
           restore-keys: fuzz-corpus-${{ matrix.target }}-
       - name: Fuzz
         env:
-          # Import pyenvisalink from the checkout; it has no dependencies to install.
+          # Import pyenvisalink from the checkout; fuzz targets do not exercise HTTP discovery.
           PYTHONPATH: ${{ github.workspace }}
         run: |
           # New inputs go to the first (cached) directory; the seeds are read only.

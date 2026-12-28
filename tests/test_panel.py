@@ -26,8 +26,9 @@ def _make_fake_aiohttp(responses=None, exc=None):
             return self._body
 
     class FakeSession:
-        def __init__(self, auth=None, timeout=None):
+        def __init__(self, auth=None, headers=None, timeout=None):
             self.auth = auth
+            self.headers = headers
             self.timeout = timeout
 
         async def __aenter__(self):

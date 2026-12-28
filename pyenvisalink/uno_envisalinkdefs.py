@@ -1,9 +1,7 @@
 import ctypes
 
 from .honeywell_envisalinkdefs import evl_ResponseTypes as honeywell_evl_ResponseTypes
-from .honeywell_envisalinkdefs import (
-    evl_TPI_Response_Codes as honeywell_evl_TPI_Response_Codes,
-)
+from .honeywell_envisalinkdefs import evl_TPI_Response_Codes as honeywell_evl_TPI_Response_Codes
 
 c_uint8 = ctypes.c_uint8
 c_uint16 = ctypes.c_uint16

@@ -117,9 +117,10 @@ class DSCClient(EnvisalinkClient):
         if rawInput != "":
             if re.match(r"\d\d:\d\d:\d\d\s", rawInput):
                 dataoffset = dataoffset + 9
-            code = rawInput[dataoffset : dataoffset + 3]
+            data_start = dataoffset + 3
+            code = rawInput[dataoffset:data_start]
             cmd["code"] = code
-            cmd["data"] = rawInput[dataoffset + 3 :][:-2]
+            cmd["data"] = rawInput[data_start:][:-2]
 
             try:
                 # Interpret the login command further to see what our handler is.

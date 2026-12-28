@@ -1,2 +1,1 @@
-aiohttp
-pre-commit
+aiohttp>=3.9

@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import logging
 import re
 from enum import Enum
@@ -380,6 +381,19 @@ class EnvisalinkAlarmPanel:
         else:
             _LOGGER.error(COMMAND_ERR)
 
+    def _basic_auth_headers(self) -> dict[str, str]:
+        # Match aiohttp.BasicAuth's historic Latin-1 encoding and validation.
+        if self._username is None:
+            raise ValueError("None is not allowed as login value")
+        if self._password is None:
+            raise ValueError("None is not allowed as password value")
+        if ":" in self._username:
+            raise ValueError('A ":" is not allowed in login (RFC 1945#section-11.1)')
+        token = base64.b64encode(f"{self._username}:{self._password}".encode("latin1")).decode(
+            "ascii"
+        )
+        return {"Authorization": f"Basic {token}"}
+
     async def discover_device_details(self) -> bool:
         self._evlVersion = 0
         self._panelType = None
@@ -388,7 +402,7 @@ class EnvisalinkAlarmPanel:
             import aiohttp
 
             async with aiohttp.ClientSession(
-                auth=aiohttp.BasicAuth(self._username, self._password),
+                headers=self._basic_auth_headers(),
                 timeout=aiohttp.ClientTimeout(total=self.connection_timeout),
             ) as client:
                 url = f"http://{self._httpHost}:{self._httpPort}/2"
@@ -452,7 +466,7 @@ class EnvisalinkAlarmPanel:
             import aiohttp
 
             async with aiohttp.ClientSession(
-                auth=aiohttp.BasicAuth(self._username, self._password),
+                headers=self._basic_auth_headers(),
                 timeout=aiohttp.ClientTimeout(total=self.connection_timeout),
             ) as client:
                 url = f"http://{self._httpHost}:{self._httpPort}/3"

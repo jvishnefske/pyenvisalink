@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pyenvisalink"
+version = "5.0.0b1"
+description = "A python3 library for running asynchronous communications with envisalink alarm control panel modules."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE.txt"]
+authors = [
+    { name = "David O'Neill", email = "ufodone@gmail.com" },
+]
+requires-python = ">=3.11"
+dependencies = [
+    "aiohttp>=3.9",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+
+[project.urls]
+Homepage = "https://github.com/ufodone/pyenvisalink"
+
+[tool.setuptools]
+packages = ["pyenvisalink"]
+
+[tool.black]
+line-length = 100
+target-version = ["py311"]
+
+[tool.isort]
+profile = "black"
+line_length = 100
+skip = [".git", ".venv", "venv", "build", "dist"]
