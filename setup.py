@@ -1,15 +1,4 @@
 #!/usr/bin/env python3
 from setuptools import setup
 
-setup(name='pyenvisalink',
-      version='4.1',
-      description='A python3 library for running asynchronus communications with envisalink alarm control panel modules.',
-      url='https://github.com/Cinntax/pyenvisalink',
-      download_url='https://github.com/Cinntax/pyenvisalink/tarball/4.1',
-      author='Dan Cinnamon',
-      author_email='dcinnamon@gmail.com',
-      license='MIT',
-      packages=['pyenvisalink'],
-      python_requires='>=3.11',
-      classifiers=['Development Status :: 4 - Beta', 'Programming Language :: Python :: 3.11', 'Programming Language :: Python :: 3.12', 'Programming Language :: Python :: 3.13']
-      )
+setup()
