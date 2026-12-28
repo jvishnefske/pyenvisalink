@@ -281,6 +281,11 @@ class DSCData(ClientTestCase):
             self.client.process_data(dsc_line("652", "90"))
         self.assertFalse(self.panel.alarm_state["partition"][1]["status"]["armed_away"])
 
+    async def test_keypad_update_with_none_status_is_ignored(self):
+        self.assertIsNone(self.client.handle_keypad_update("622", ""))
+        self.client.process_data(dsc_line("622"))
+        self.client.process_data(dsc_line("626"))
+
 
 class UnoMalformedData(ClientTestCase):
     panel_type = PANEL_TYPE_UNO

@@ -95,15 +95,11 @@ class HoneywellServer(MockServer):
 
         cmd, data = self.decode_command(line)
 
-        if cmd is None:
-            # Invalid command received
-            return False
-
         success = False
         if cmd == CMD_POLL:  # Poll
             success = await self.poll()
         elif cmd == CMD_CHANGE_DEFAULT_PARTITION:  # Change Default Partition
-            success = await self.change_default_partition()
+            success = await self.change_default_partition(data)
         elif cmd == CMD_DUMP_ZONE_TIMERS:  # Dump Zone Timers
             success = await self.dump_zone_timers()
         elif cmd == CMD_KEYPRESS_TO_PARTITION:  # Keypress to specific partition
@@ -362,10 +358,7 @@ class HoneywellServer(MockServer):
                     self._keystroke_buffers[partition]["keys"] = ""
                     self._keystroke_buffers[partition]["last_key_time"] = 0
 
-            try:
-                await asyncio.sleep(0.1)
-            except asyncio.exceptions.TimeoutError:
-                pass
+            await asyncio.sleep(0.1)
 
     async def arm_stay(self):
         log.info("arm_stay")

@@ -405,10 +405,8 @@ class HoneywellClient(EnvisalinkClient):
             return "armedaway"
         elif bool(flags.ready):
             return "ready"
-        elif not bool(flags.ready):
-            return "notready"
         else:
-            return "unknown"
+            return "notready"
 
     def get_zone_report_type(flags, alpha):
         if bool(flags.alarm) or bool(flags.alarm_fire_zone) or bool(flags.fire):

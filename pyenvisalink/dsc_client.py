@@ -318,6 +318,8 @@ class DSCClient(EnvisalinkClient):
             }
         else:
             new_status = evl_ResponseTypes[code]["status"]
+            if new_status is None:
+                return None
 
         updatedPartitions = []
         for part in self._alarmPanel.alarm_state["partition"]:

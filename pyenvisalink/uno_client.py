@@ -85,20 +85,9 @@ class UnoClient(HoneywellClient):
             if not partitionState or partitionState["name"] == "NOT_USED":
                 continue
 
-            previouslyArmed = self._alarmPanel.alarm_state["partition"][partitionNumber][
-                "status"
-            ].get("armed", False)
             self._alarmPanel.alarm_state["partition"][partitionNumber]["status"].update(
                 partitionState["status"]
             )
-
-            if partitionState["name"] == "EXIT_ENTRY_DELAY":
-                self._alarmPanel.alarm_state["partition"][partitionNumber]["status"].update(
-                    {
-                        "exit_delay": not previouslyArmed,
-                        "entry_delay": previouslyArmed,
-                    }
-                )
 
             _LOGGER.debug(
                 "Partition " + str(partitionNumber) + " is in state " + partitionState["name"]

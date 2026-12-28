@@ -31,10 +31,6 @@ class UnoServer(HoneywellServer):
 
         cmd, data = self.decode_command(line)
 
-        if cmd is None:
-            # Invalid command received
-            return False
-
         success = False
         if cmd == CMD_BYPASS_ZONE:
             success = await self.bypass_zone(data)

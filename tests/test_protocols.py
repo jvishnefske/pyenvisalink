@@ -232,6 +232,10 @@ class HoneywellSession(ClientTestCase):
         self.assertEqual(HoneywellClient.get_partition_state(f, ""), "armedaway")
 
         f = IconLED_Flags()
+        f.low_battery = 1
+        self.assertEqual(HoneywellClient.get_zone_report_type(f, ""), "battery")
+
+        f = IconLED_Flags()
         f.ready = 1
         self.assertEqual(HoneywellClient.get_partition_state(f, ""), "ready")
         self.assertEqual(HoneywellClient.get_zone_report_type(f, ""), "unknown")
@@ -752,6 +756,106 @@ class ConnectionAndCommandQueue(unittest.IsolatedAsyncioTestCase):
         ):
             await client.read_loop()
         self.assertTrue(writer.closed)
+
+    async def test_read_loop_unexpected_exception_disconnects_and_reconnects(self):
+        panel = EnvisalinkAlarmPanel("127.0.0.1")
+        panel.panel_type = PANEL_TYPE_HONEYWELL
+        panel._syncConnect = asyncio.get_running_loop().create_future()
+        client = HoneywellClient(panel)
+        client._reconnect_time = 2
+
+        attempts = 0
+
+        async def flaky_connect():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("connect boom")
+            client._shutdown = True
+
+        slept = []
+
+        async def fake_sleep(delay):
+            slept.append(delay)
+
+        with (
+            mock.patch.object(client, "connect", side_effect=flaky_connect),
+            mock.patch("asyncio.sleep", side_effect=fake_sleep),
+            self.assertLogs("pyenvisalink.envisalink_base_client", "ERROR") as logs,
+        ):
+            await client.read_loop()
+
+        self.assertEqual(attempts, 2)
+        self.assertEqual(slept, [2])
+        self.assertTrue(any("Caught unexpected exception" in m for m in logs.output))
+        self.assertTrue(any("Reconnection attempt in 2s" in m for m in logs.output))
+
+    async def test_command_queue_recovers_from_unexpected_exceptions(self):
+        panel = EnvisalinkAlarmPanel("127.0.0.1", commandTimeout=0.05)
+        panel.panel_type = PANEL_TYPE_HONEYWELL
+        panel._syncConnect = asyncio.get_running_loop().create_future()
+        client = HoneywellClient(panel)
+
+        # Case 1: wait_for raises an unexpected non-TimeoutError exception
+        orig_wait_for = asyncio.wait_for
+        wait_calls = 0
+
+        async def flaky_wait_for(awaitable, timeout=None):
+            nonlocal wait_calls
+            wait_calls += 1
+            if wait_calls == 1:
+                awaitable.close()
+                client._shutdown = True
+                raise RuntimeError("wait boom")
+            return await orig_wait_for(awaitable, timeout=timeout)
+
+        with (
+            mock.patch("asyncio.wait_for", side_effect=flaky_wait_for),
+            self.assertLogs("pyenvisalink.envisalink_base_client", "ERROR") as logs,
+        ):
+            await client.process_command_queue()
+        self.assertTrue(
+            any("Command processor woke up due unexpected exception" in m for m in logs.output)
+        )
+
+        # Case 2: outer queue loop raises an unexpected exception before wait_for
+        client._shutdown = False
+
+        class BrokenOp:
+            expiryTime = 0
+
+            @property
+            def state(self):
+                client._shutdown = True
+                raise RuntimeError("queue boom")
+
+        client._commandQueue = [BrokenOp()]
+
+        with self.assertLogs("pyenvisalink.envisalink_base_client", "ERROR") as logs:
+            await client.process_command_queue()
+        self.assertTrue(
+            any("Command processor caught unexpected exception" in m for m in logs.output)
+        )
+
+
+class SyncClientInit(unittest.TestCase):
+    def test_init_without_running_event_loop_sets_event_loop_none(self):
+        panel = EnvisalinkAlarmPanel("127.0.0.1")
+        client = HoneywellClient(panel)
+        self.assertIsNone(client._eventLoop)
+
+        async def run_task():
+            done = asyncio.Event()
+
+            async def work():
+                done.set()
+
+            client.create_internal_task(work(), name="fallback")
+            await asyncio.wait_for(done.wait(), 2)
+            if client._activeTasks:
+                await asyncio.gather(*list(client._activeTasks))
+
+        asyncio.run(run_task())
 
 
 class AbstractClient(unittest.IsolatedAsyncioTestCase):

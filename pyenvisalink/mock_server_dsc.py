@@ -86,7 +86,7 @@ class DscServer(MockServer):
 
     def decode_command(self, line) -> (str, str):
         if len(line) < 5:
-            return None
+            return (None, None)
 
         cmd = line[:3]
         data = line[3:-2]
@@ -96,7 +96,7 @@ class DscServer(MockServer):
         valid_checksum = self.get_checksum(cmd, data)
         if checksum != valid_checksum:
             log.error(f"Invalid checksum ({valid_checksum}) for command: '{line}'")
-            return None
+            return (None, None)
 
         return (cmd, data)
 

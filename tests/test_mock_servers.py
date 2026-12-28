@@ -2,6 +2,9 @@
 
 import asyncio
 import base64
+import logging
+import runpy
+import sys
 import time
 import unittest
 from unittest import mock
@@ -76,9 +79,12 @@ class DscMockServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(writer.written[-1], b"5053CD\r\n")
 
         # Invalid short / bad checksum commands
-        self.assertIsNone(srv.decode_command("12"))
+        self.assertEqual(srv.decode_command("12"), (None, None))
+        self.assertFalse(await srv.process_command("12"))
         with self.assertLogs("pyenvisalink.mock_server_dsc", "ERROR"):
-            self.assertIsNone(srv.decode_command("00000"))
+            self.assertEqual(srv.decode_command("00000"), (None, None))
+        with self.assertLogs("pyenvisalink.mock_server_dsc", "ERROR"):
+            self.assertFalse(await srv.process_command("00000"))
 
         # Login failure & success
         with self.assertLogs("pyenvisalink.mock_server_dsc", "ERROR"):
@@ -102,10 +108,17 @@ class DscMockServerTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertTrue(await srv.process_command(srv.encode_command(code, data).strip()))
 
-        # Arm stay schedules entry_delay
-        with mock.patch("asyncio.sleep", new=mock.AsyncMock()):
+        # Arm stay schedules entry_delay and sends 652 armed stay once elapsed
+        orig_sleep = asyncio.sleep
+
+        async def fast_sleep(_delay):
+            await orig_sleep(0)
+
+        with mock.patch("asyncio.sleep", side_effect=fast_sleep):
             self.assertTrue(await srv.process_command(srv.encode_command("031", "1").strip()))
-            await asyncio.sleep(0)
+            await orig_sleep(0)
+            await orig_sleep(0)
+        self.assertIn(srv.encode_command("652", "11").encode(), writer.written)
 
         # Unhandled command
         self.assertFalse(await srv.process_command(srv.encode_command("999", "").strip()))
@@ -125,12 +138,12 @@ class HoneywellAndUnoMockServerTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(await srv.process_command("pw"))
         self.assertTrue(await srv.process_command("^00,$"))
+        self.assertTrue(await srv.process_command("^01,1$"))
         self.assertTrue(await srv.process_command("^02,$"))
         self.assertTrue(await srv.process_command("^03,1,1$"))
         self.assertFalse(await srv.process_command("^99,$"))
         self.assertEqual(srv.encode_command("00", ""), "00\r\n")
         self.assertEqual(srv.decode_command("1234"), ("key", "1234"))
-        self.assertTrue(await srv.change_default_partition("1"))
 
         # Zone faults, armed modes, messages, and disarm
         await srv.set_zone_state(1, True)
@@ -186,6 +199,49 @@ class HoneywellAndUnoMockServerTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.15)
 
         await srv.disconnected()
+
+    async def test_honeywell_keypad_updater_states(self):
+        srv = HoneywellServer(16, 2, "pw", "1234")
+        writer = FakeWriter()
+        srv.connected(writer)
+        srv._logged_in = True
+
+        # Step through: ready (with TimeoutError), arming countdown finishing (1 -> 0),
+        # armed steady-state, and faulted zone (not ready), then stop.
+        step = 0
+
+        async def step_wait_for(awaitable, timeout=None):
+            nonlocal step
+            awaitable.close()
+            step += 1
+            if step == 1:
+                # Transition from ready -> arming with countdown=1
+                srv._led_state.ready = 0
+                srv._led_state.armed_stay = 1
+                srv._led_state.not_used2 = 0
+                srv._led_state.not_used3 = 0
+                srv._arm_countdown = 1
+                raise asyncio.exceptions.TimeoutError
+            if step == 2:
+                # Countdown just reached 0; next iteration hits armed steady-state
+                return True
+            if step == 3:
+                # Fault zone 1 so next iteration hits not-ready faulted-zone branch
+                srv._zone_states[0]["fault"] = True
+                return True
+            srv._logged_in = False
+            return True
+
+        with mock.patch("asyncio.wait_for", side_effect=step_wait_for):
+            await srv.keypad_updater()
+
+        output = b"".join(writer.written).decode("ascii")
+        self.assertIn("****DISARMED****  Ready to Arm", output)
+        self.assertIn("May Exit Now 001", output)
+        self.assertIn("ARMED ***STAY***", output)
+        self.assertIn("FAULT 01 Zone 1", output)
+        self.assertEqual(srv._led_state.not_used2, 1)
+        self.assertEqual(srv._led_state.not_used3, 1)
 
     async def test_uno_mock_server_commands(self):
         srv = UnoServer(16, 2, "pw", "1234")
@@ -261,6 +317,128 @@ class EvlMockHandlersTests(unittest.IsolatedAsyncioTestCase):
         tpi_writer = FakeWriter()
         await evl_mock.handle_client(tpi_reader, tpi_writer)
         self.assertTrue(any(b"5053CD" in chunk for chunk in tpi_writer.written))
+
+    async def test_accept_callbacks_timeouts_errors_and_cli_disarm(self):
+        evl_mock.evl_username = "user"
+        evl_mock.evl_password = "pw"
+        evl_mock.evl_version = "4"
+        evl_mock.evl_mock_type = "HONEYWELL"
+        evl_mock.conns_open = 0
+        evl_mock.clients.clear()
+        evl_mock.evl_server = HoneywellServer(16, 2, "pw", "1234")
+
+        # accept_client -> handle_client timeout, failed command break, and client_done cleanup
+        tpi_reader = mock.MagicMock()
+        tpi_reader.readline = mock.AsyncMock(side_effect=[asyncio.TimeoutError(), b"wrong\r\n"])
+        tpi_writer = FakeWriter()
+        with self.assertLogs("pyenvisalink.mock_server_honeywell", "ERROR"):
+            evl_mock.accept_client(tpi_reader, tpi_writer)
+            tasks = list(evl_mock.clients.keys())
+            self.assertEqual(len(tasks), 1)
+            await asyncio.gather(*tasks)
+        self.assertTrue(tpi_writer.closed)
+        self.assertEqual(evl_mock.clients, {})
+        self.assertEqual(evl_mock.conns_open, 0)
+
+        # handle_client catches unexpected reader exception and cleans up
+        err_reader = mock.MagicMock()
+        err_reader.readline = mock.AsyncMock(side_effect=RuntimeError("read boom"))
+        err_writer = FakeWriter()
+        with self.assertLogs("pyenvisalink.evl_mock", "ERROR"):
+            await evl_mock.handle_client(err_reader, err_writer)
+        self.assertEqual(evl_mock.conns_open, 0)
+
+        # accept_http_client -> handle_http_client and client_done cleanup
+        http_reader = asyncio.StreamReader()
+        http_reader.feed_data(b"GET /2 HTTP/1.1\r\n\r\n")
+        http_writer = FakeWriter()
+        evl_mock.accept_http_client(http_reader, http_writer)
+        await asyncio.gather(*list(evl_mock.clients.keys()))
+        self.assertTrue(http_writer.closed)
+        self.assertIn(b"401 Authorization Required", http_writer.written[0])
+
+        # accept_cli_client -> handle_cli_client timeout, disarm, EOF, and client_done cleanup
+        cli_reader = mock.MagicMock()
+        cli_reader.readline = mock.AsyncMock(side_effect=[asyncio.TimeoutError(), b"disarm\n", b""])
+        cli_writer = FakeWriter()
+        evl_mock.accept_cli_client(cli_reader, cli_writer)
+        await asyncio.gather(*list(evl_mock.clients.keys()))
+        self.assertTrue(cli_writer.closed)
+        self.assertEqual(evl_mock.evl_server._led_state.ready, 1)
+
+    async def test_evl_mock_main_panel_types_and_servers(self):
+        evl_mock.evl_version = "4"
+        evl_mock.evl_password = "pw"
+        evl_mock.evl_code = "1234"
+
+        for panel_type, expected_cls in (
+            ("DSC", DscServer),
+            ("HONEYWELL", HoneywellServer),
+            ("UNO", UnoServer),
+        ):
+            with self.subTest(panel_type=panel_type):
+                evl_mock.evl_mock_type = panel_type
+                servers = []
+
+                async def fake_start_server(cb, host=None, port=None):
+                    srv = mock.MagicMock()
+                    srv.start_serving = mock.AsyncMock()
+                    servers.append((cb, port, srv))
+                    return srv
+
+                with (
+                    mock.patch("asyncio.start_server", side_effect=fake_start_server),
+                    mock.patch("asyncio.sleep", side_effect=StopAsyncIteration),
+                ):
+                    with self.assertRaises(StopAsyncIteration):
+                        await evl_mock.main()
+
+                self.assertIsInstance(evl_mock.evl_server, expected_cls)
+                self.assertEqual([port for _, port, _ in servers], [4025, 8080, 8000])
+                for _, _, srv in servers:
+                    srv.start_serving.assert_awaited_once()
+
+        evl_mock.evl_mock_type = "UNKNOWN"
+        with self.assertRaises(KeyError):
+            await evl_mock.main()
+
+    def test_evl_mock_cli_entrypoint(self):
+        saved_mod = sys.modules.pop("pyenvisalink.evl_mock", None)
+        root_logger = logging.getLogger("")
+        orig_level = root_logger.level
+        orig_handlers = list(root_logger.handlers)
+        ran_coros = []
+
+        def fake_run(coro):
+            ran_coros.append(coro)
+            coro.close()
+
+        try:
+            with (
+                mock.patch.object(sys, "argv", ["evl_mock.py"]),
+                mock.patch("builtins.print"),
+                self.assertRaises(SystemExit) as cm,
+            ):
+                runpy.run_module("pyenvisalink.evl_mock", run_name="__main__")
+            self.assertEqual(cm.exception.code, 1)
+
+            sys.modules.pop("pyenvisalink.evl_mock", None)
+            with (
+                mock.patch.object(sys, "argv", ["evl_mock.py", "dsc", "4", "user", "pw", "1234"]),
+                mock.patch("asyncio.run", side_effect=fake_run),
+            ):
+                ns = runpy.run_module("pyenvisalink.evl_mock", run_name="__main__")
+            self.assertEqual(ns["evl_mock_type"], "DSC")
+            self.assertEqual(ns["evl_version"], "4")
+            self.assertEqual(ns["evl_username"], "user")
+            self.assertEqual(ns["evl_password"], "pw")
+            self.assertEqual(ns["evl_code"], "1234")
+            self.assertEqual(len(ran_coros), 1)
+        finally:
+            root_logger.setLevel(orig_level)
+            root_logger.handlers[:] = orig_handlers
+            if saved_mod is not None:
+                sys.modules["pyenvisalink.evl_mock"] = saved_mod
 
 
 if __name__ == "__main__":
