@@ -42,7 +42,10 @@ class EnvisalinkClient:
     def __init__(self, panel):
         self._loggedin = False
         self._alarmPanel = panel
-        self._eventLoop = asyncio.get_event_loop()
+        try:
+            self._eventLoop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._eventLoop = None
         self._reader = None
         self._writer = None
         self._shutdown = False
@@ -57,7 +60,8 @@ class EnvisalinkClient:
         self._connect_time = 0
 
     def create_internal_task(self, coro, name=None):
-        task = self._eventLoop.create_task(coro, name=name)
+        loop = self._eventLoop or asyncio.get_running_loop()
+        task = loop.create_task(coro, name=name)
         task.add_done_callback(self.complete_internal_task)
         self._activeTasks.add(task)
 
@@ -140,7 +144,11 @@ class EnvisalinkClient:
                                 await self.disconnect()
                             break
 
-                        data = data.decode("ascii")
+                        try:
+                            data = data.decode("ascii")
+                        except UnicodeDecodeError:
+                            _LOGGER.error("Received invalid message. Skipping.")
+                            continue
                         _LOGGER.debug("{---------------------------------------")
                         _LOGGER.debug(str.format("RX < {0}", data))
 
@@ -277,7 +285,7 @@ class EnvisalinkClient:
 
     async def keypresses_to_default_partition(self, keypresses):
         """Public method for sending a key to a particular partition."""
-        self.send_data(keypresses)
+        await self.send_data(keypresses)
 
     async def keypresses_to_partition(self, partitionNumber, keypresses):
         """Public method to send a key to the default partition."""
@@ -325,9 +333,14 @@ class EnvisalinkClient:
 
     def process_data(self, data) -> str:
         cmd = self.parseHandler(data)
+        if not cmd:
+            return
 
         result = None
-        try:
+        handlerFunc = getattr(self, cmd.get("handler", ""), None)
+        if handlerFunc is None:
+            _LOGGER.debug("No handler configured for evl command.")
+        else:
             _LOGGER.debug(
                 str.format(
                     "calling handler: {0} for code: {1} with data: {2}",
@@ -336,19 +349,17 @@ class EnvisalinkClient:
                     cmd["data"],
                 )
             )
-            handlerFunc = getattr(self, cmd["handler"])
-            result = handlerFunc(cmd["code"], cmd["data"])
+            try:
+                result = handlerFunc(cmd["code"], cmd["data"])
+            except (ValueError, IndexError, KeyError):
+                _LOGGER.exception(
+                    "Ignoring malformed data from the envisalink for code %s", cmd["code"]
+                )
+                return
 
-        except (AttributeError, TypeError, KeyError):
-            _LOGGER.debug("No handler configured for evl command.")
-
-        try:
+        if result and cmd.get("state_change"):
             _LOGGER.debug("Invoking state change callbacks")
-            if result and cmd["state_change"]:
-                self.handle_state_change_callbacks(result)
-
-        except (AttributeError, TypeError, KeyError) as ex:
-            _LOGGER.debug("No callback configured for evl command. %r", ex)
+            self.handle_state_change_callbacks(result)
 
     def handle_state_change_callbacks(self, updates):
         for change_type, values in updates.items():
@@ -625,7 +636,7 @@ class EnvisalinkClient:
                     # Tag the command to be retried in the future by the command processor task
                     op.state = self.Operation.State.RETRY
                     op.retryTime = time.time() + op.retryDelay
-                    _LOGGER.warn(
+                    _LOGGER.warning(
                         f"Command '{op.cmd} {op.data}' failed; retry in {op.retryDelay} seconds."
                     )
         else:

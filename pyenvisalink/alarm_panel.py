@@ -4,8 +4,6 @@ import re
 from enum import Enum
 from functools import partial
 
-import aiohttp
-
 from .alarm_state import AlarmState
 from .const import (
     EVL3_MAX_ZONES,
@@ -387,6 +385,8 @@ class EnvisalinkAlarmPanel:
         self._panelType = None
 
         try:
+            import aiohttp
+
             async with aiohttp.ClientSession(
                 auth=aiohttp.BasicAuth(self._username, self._password),
                 timeout=aiohttp.ClientTimeout(total=self.connection_timeout),
@@ -394,7 +394,7 @@ class EnvisalinkAlarmPanel:
                 url = f"http://{self._httpHost}:{self._httpPort}/2"
                 resp = await client.get(url)
                 if resp.status != 200:
-                    _LOGGER.warn(
+                    _LOGGER.warning(
                         "Unable to discover Envisalink version and panel type: '%s'",
                         resp.status,
                     )
@@ -433,9 +433,9 @@ class EnvisalinkAlarmPanel:
                         PANEL_TYPE_HONEYWELL,
                         PANEL_TYPE_UNO,
                     ]:
-                        _LOGGER.warn("Unrecognized panel type: %s", self._panelType)
+                        _LOGGER.warning("Unrecognized panel type: %s", self._panelType)
                 else:
-                    _LOGGER.warn("Unable to parse panel info: raw HTML: %s", html)
+                    _LOGGER.warning("Unable to parse panel info: raw HTML: %s", html)
 
         except Exception as ex:
             _LOGGER.error("Unable to fetch panel information: %s", ex)
@@ -449,6 +449,8 @@ class EnvisalinkAlarmPanel:
         self._firmwareVersion = None
 
         try:
+            import aiohttp
+
             async with aiohttp.ClientSession(
                 auth=aiohttp.BasicAuth(self._username, self._password),
                 timeout=aiohttp.ClientTimeout(total=self.connection_timeout),
@@ -460,7 +462,7 @@ class EnvisalinkAlarmPanel:
                     return self.ConnectionResult.INVALID_AUTHORIZATION
                 elif resp.status == 404:
                     # Connection was successful but unable to extract FW and MAC info
-                    _LOGGER.warn(
+                    _LOGGER.warning(
                         (
                             "Connection successful but unable to fetch FW/MAC: "
                             "404 (page not found): '%s'"
@@ -469,7 +471,7 @@ class EnvisalinkAlarmPanel:
                     )
                 elif resp.status != 200:
                     # Connection was successful but unable to extract FW and MAC info
-                    _LOGGER.warn(
+                    _LOGGER.warning(
                         "Connection successful but unable to fetch FW/MAC: '%s'",
                         resp.status,
                     )
@@ -481,13 +483,13 @@ class EnvisalinkAlarmPanel:
 
                     m = re.search(fw_regex, html)
                     if m is None or m.lastindex != 1:
-                        _LOGGER.warn("# Unable to extract Firmware version")
+                        _LOGGER.warning("# Unable to extract Firmware version")
                     else:
                         self._firmwareVersion = m.group(1)
 
                     m = re.search(mac_regex, html)
                     if m is None or m.lastindex != 1:
-                        _LOGGER.warn("# Unable to extract MAC address")
+                        _LOGGER.warning("# Unable to extract MAC address")
                     else:
                         self._macAddress = m.group(1).lower()
         except Exception as ex:

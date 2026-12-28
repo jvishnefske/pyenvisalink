@@ -1,411 +1,798 @@
-"""What the Honeywell and DSC clients send, and how they read what the envisalink sends."""
+"""What Honeywell, DSC, and Uno clients send, and how they read what the envisalink sends."""
+
 import asyncio
+import time
 import unittest
 from unittest import mock
 
-from pyenvisalink import DSCClient, EnvisalinkAlarmPanel, EnvisalinkClient, HoneywellClient
+from pyenvisalink.alarm_panel import EnvisalinkAlarmPanel
+from pyenvisalink.const import (
+    PANEL_TYPE_DSC,
+    PANEL_TYPE_HONEYWELL,
+    PANEL_TYPE_UNO,
+    STATE_CHANGE_KEYPAD,
+    STATE_CHANGE_PARTITION,
+    STATE_CHANGE_ZONE,
+    STATE_CHANGE_ZONE_BYPASS,
+)
+from pyenvisalink.dsc_client import DSCClient
+from pyenvisalink.envisalink_base_client import EnvisalinkClient
+from pyenvisalink.honeywell_client import HoneywellClient
+from pyenvisalink.honeywell_envisalinkdefs import IconLED_Flags
+from pyenvisalink.uno_client import UnoClient
+from tests.test_clients import ClientTestCase, FakeWriter, dsc_frame, dsc_line
 
-from tests.test_clients import ClientTestCase, FakeTransport, dsc_frame
+
+def sent(writer):
+    return [line.decode("ascii") for line in writer.written]
 
 
-def sent(transport):
-    return [line.decode('ascii') for line in transport.written]
-
-
-def zone_dump(*seconds_ago):
+def zone_dump(*ticks_list):
     """Little-endian zone timer words: 0xFFFF counts down one tick per five seconds."""
     words = []
-    for seconds in seconds_ago:
-        value = 0x10000 - seconds // 5
-        words.append(f'{value & 0xFF:02X}{value >> 8:02X}')
-    return ''.join(words)
+    for ticks in ticks_list:
+        value = 0xFFFF - ticks
+        words.append(f"{value & 0xFF:02X}{value >> 8:02X}")
+    return "".join(words)
 
 
 class HoneywellCommands(ClientTestCase):
-    def test_keypresses_go_one_key_at_a_time_to_the_partition(self):
-        self.client.keypresses_to_partition(2, '12')
-        self.assertEqual(sent(self.transport), ['^03,2,1$\r\n', '^03,2,2$\r\n'])
+    async def test_detect(self):
+        self.assertTrue(HoneywellClient.detect("Login:"))
+        self.assertFalse(HoneywellClient.detect("5053CD"))
 
-    def test_arm_and_disarm_send_the_code_and_mode_key(self):
-        for method, key in (('arm_stay_partition', '3'), ('arm_away_partition', '2'),
-                            ('arm_max_partition', '4'), ('arm_night_partition', '7'),
-                            ('disarm_partition', '1')):
-            with self.subTest(method=method):
-                self.transport.written.clear()
-                getattr(self.client, method)('12', 1)
-                self.assertEqual(sent(self.transport), ['^03,1,1$\r\n', '^03,1,2$\r\n', f'^03,1,{key}$\r\n'])
+    async def test_keypresses_go_one_key_at_a_time_to_the_partition(self):
+        await self.run_queued_command(self.client.keypresses_to_partition(2, "12"))
+        self.assertEqual(sent(self.writer), ["^03,2,1$\r\n", "^03,2,2$\r\n"])
 
-    def test_panic_sends_the_panic_key_to_partition_1(self):
-        self.client.panic_alarm('Police')
-        self.assertEqual(sent(self.transport), ['^03,1,C$\r\n'])
+    async def test_arm_and_disarm_send_the_code_and_mode_key(self):
+        cases = (
+            ("arm_stay_partition", ("12", 1), ["^03,1,1$\r\n", "^03,1,2$\r\n", "^03,1,3$\r\n"]),
+            ("arm_away_partition", ("12", 1), ["^03,1,1$\r\n", "^03,1,2$\r\n", "^03,1,2$\r\n"]),
+            ("arm_max_partition", ("12", 1), ["^03,1,1$\r\n", "^03,1,2$\r\n", "^03,1,4$\r\n"]),
+            (
+                "arm_night_partition",
+                ("12", 1),
+                ["^03,1,1$\r\n", "^03,1,2$\r\n", "^03,1,3$\r\n", "^03,1,3$\r\n"],
+            ),
+            (
+                "arm_night_partition",
+                ("12", 1, "7"),
+                ["^03,1,1$\r\n", "^03,1,2$\r\n", "^03,1,7$\r\n"],
+            ),
+            ("disarm_partition", ("12", 1), ["^03,1,1$\r\n", "^03,1,2$\r\n", "^03,1,1$\r\n"]),
+        )
+        for method, args, expected in cases:
+            with self.subTest(method=method, args=args):
+                self.writer.written.clear()
+                self.client._shutdown = False
+                await self.run_queued_command(getattr(self.client, method)(*args))
+                self.assertEqual(sent(self.writer), expected)
 
-    def test_dump_zone_timers_and_raw_keypresses(self):
-        self.client.dump_zone_timers()
-        self.client.keypresses_to_default_partition('*1')
-        self.assertEqual(sent(self.transport), ['^02,$\r\n', '*1\r\n'])
+    async def test_panic_chime_dump_and_raw_keypresses(self):
+        await self.run_queued_command(self.client.panic_alarm("Police"))
+        self.client._shutdown = False
+        await self.run_queued_command(self.client.toggle_chime("12"))
+        self.client._shutdown = False
+        await self.run_queued_command(self.client.dump_zone_timers())
+        await self.client.keypresses_to_default_partition("*1")
+        self.assertEqual(
+            sent(self.writer),
+            [
+                "^03,1,C$\r\n",
+                "^03,1,1$\r\n",
+                "^03,1,2$\r\n",
+                "^03,1,9$\r\n",
+                "^02,$\r\n",
+                "*1\r\n",
+            ],
+        )
 
 
 class HoneywellSession(ClientTestCase):
-    def test_login_prompt_sends_the_password_and_ok_logs_in(self):
+    async def test_login_prompt_sends_password_and_ok_logs_in(self):
         results = []
-        self.panel.callback_login_success = results.append
-        self.client.data_received(b'Login:\r\n')
-        self.assertEqual(sent(self.transport), ['user\r\n'])
-        self.client.data_received(b'OK\r\n')
+        self.panel.callback_login_success = lambda: results.append("ok")
+        self.client.process_data("Login:")
+        await asyncio.gather(*list(self.client._activeTasks))
+        self.assertEqual(sent(self.writer), ["user\r\n"])
+
+        self.client.process_data("OK")
         self.assertTrue(self.client._loggedin)
-        self.assertEqual(results, [None])
+        self.assertTrue(self.client.is_online())
+        self.assertEqual(results, ["ok"])
 
-    def test_failed_login_stops_the_client(self):
+    async def test_failed_login_and_timeout_callbacks(self):
         failures = []
-        self.panel.callback_login_failure = failures.append
-        with self.assertLogs('pyenvisalink.envisalink_base_client', 'ERROR'):
-            self.client.data_received(b'FAILED\r\n')
+        timeouts = []
+        self.panel.callback_login_failure = lambda: failures.append("fail")
+        self.panel.callback_login_timeout = lambda: timeouts.append("timeout")
+        with self.assertLogs("pyenvisalink.envisalink_base_client", "ERROR"):
+            self.client.process_data("FAILED")
         self.assertFalse(self.client._loggedin)
-        self.assertTrue(self.client._shutdown)
-        self.assertEqual(failures, [None])
+        self.assertEqual(failures, ["fail"])
 
-    def test_unrecognised_text_after_login_is_ignored(self):
+        self.panel._syncConnect = asyncio.get_running_loop().create_future()
+        with self.assertLogs("pyenvisalink.envisalink_base_client", "ERROR"):
+            self.client.process_data("Timed Out!")
+        self.assertEqual(timeouts, ["timeout"])
+
+    async def test_unrecognised_text_after_login_and_unknown_code(self):
         self.client._loggedin = True
-        with self.assertLogs('pyenvisalink.honeywell_client', 'ERROR'):
-            self.client.data_received(b'garbage\r\n')
-        self.assertEqual(self.transport.written, [])
+        with self.assertLogs("pyenvisalink.honeywell_client", "ERROR"):
+            self.client.process_data("garbage")
+        with self.assertLogs("pyenvisalink.honeywell_client", "WARNING"):
+            self.client.process_data("%99,1$")
+        self.assertEqual(self.writer.written, [])
 
-    def test_unknown_code_has_no_handler(self):
-        with self.assertLogs('pyenvisalink.honeywell_client', 'WARNING'):
-            self.client.data_received(b'%99,1$\r\n')
+    async def test_command_responses_and_debug_info(self):
+        # Success ack
+        op = self.client.Operation("00", "", None, "")
+        op.state = self.client.Operation.State.SENT
+        self.client._commandQueue.append(op)
+        self.client.process_data("^00,00$")
+        self.assertEqual(op.state, self.client.Operation.State.SUCCEEDED)
 
-    def test_command_and_poll_responses(self):
-        polls = []
-        self.panel.callback_poll_response = polls.append
-        self.client.data_received(b'^00,00$\r\n')
-        self.assertEqual(polls, [None])
-        with self.assertLogs(level='ERROR') as logs:
-            self.client.data_received(b'^03,02$\r\n')
-        self.assertIn('Unknown Command', logs.output[0])
+        # Known non-retry error
+        op2 = self.client.Operation("03", "1,1", None, "1,1")
+        op2.state = self.client.Operation.State.SENT
+        self.client._commandQueue = [op2]
+        with self.assertLogs("pyenvisalink.honeywell_client", "ERROR") as logs:
+            self.client.process_data("^03,02$")
+        self.assertIn("Unknown Command", logs.output[0])
+        self.assertEqual(op2.state, self.client.Operation.State.FAILED)
 
-    def test_keypad_update_sets_the_partition_flags(self):
-        self.client.data_received(b'%00,01,1C08,08,00,****DISARMED****  Ready to Arm  $\r\n')
-        status = self.panel.alarm_state['partition'][1]['status']
-        self.assertEqual(status['alpha'], '****DISARMED****  Ready to Arm  ')
-        self.assertEqual(status['beep'], 'off')
-        self.assertTrue(status['ready'])
-        self.assertTrue(status['ac_present'])
-        self.assertFalse(status['alarm'])
+        # Unrecognized response code
+        op3 = self.client.Operation("03", "1,1", None, "1,1")
+        op3.state = self.client.Operation.State.SENT
+        self.client._commandQueue = [op3]
+        with self.assertLogs("pyenvisalink.honeywell_client", "ERROR"):
+            self.client.process_data("^03,99$")
+        self.assertEqual(op3.state, self.client.Operation.State.FAILED)
 
-    def test_keypad_update_with_wrong_field_count_is_ignored(self):
-        before = dict(self.panel.alarm_state['partition'][1]['status'])
-        with self.assertLogs('pyenvisalink.honeywell_client', 'ERROR'):
-            self.client.handle_keypad_update('%00', '01,1C08,08')
-        self.assertEqual(self.panel.alarm_state['partition'][1]['status'], before)
+        # Debug info %99 / handle_debug_info
+        with self.assertLogs("pyenvisalink.honeywell_client", "DEBUG"):
+            self.client.handle_debug_info("%10", "bad")
 
-    def test_zone_state_change_marks_open_zones(self):
-        # Zones 1 and 3 open: bits 0 and 2 of the first little-endian word.
-        data = '0500' + '0000' * 3
-        self.client.data_received(f'%01,{data}$\r\n'.encode('ascii'))
-        zones = self.panel.alarm_state['zone']
-        self.assertTrue(zones[1]['status']['open'])
-        self.assertFalse(zones[2]['status']['open'])
-        self.assertTrue(zones[3]['status']['fault'])
-        self.assertEqual(zones[3]['last_fault'], 0)
+    async def test_keypad_update_partition_zones_bypass_and_timers(self):
+        # Invalid '%' inside payload is ignored
+        with self.assertLogs("pyenvisalink.honeywell_client", "ERROR"):
+            self.assertIsNone(self.client.handle_keypad_update("%00", "01,%bad"))
 
-    def test_zone_state_change_on_evl4_covers_128_zones(self):
-        panel = EnvisalinkAlarmPanel('h', envisalinkVersion=4)
-        client = HoneywellClient(panel, self.loop)
-        client.handle_zone_state_change('%01', '0000' * 7 + '0080')
-        self.assertTrue(panel.alarm_state['zone'][128]['status']['open'])
-        self.assertEqual(sum(zone['status']['open'] for zone in panel.alarm_state['zone'].values()), 1)
+        # Partition status update (not_used2 & not_used3 set -> 0x1C08) with comma in alpha
+        self.client.process_data("%00,01,1C08,08,00,****DISARMED****,  Ready to Arm  $")
+        status = self.panel.alarm_state["partition"][1]["status"]
+        self.assertEqual(status["alpha"], "****DISARMED****,  Ready to Arm  ")
+        self.assertEqual(status["beep"], "off")
+        self.assertTrue(status["ready"])
+        self.assertTrue(status["ac_present"])
+        self.assertFalse(status["alarm"])
 
-    def test_partition_state_change(self):
-        self.client.data_received(b'%02,0104070300000000$\r\n')
-        partitions = self.panel.alarm_state['partition']
-        self.assertTrue(partitions[1]['status']['ready'])
-        self.assertTrue(partitions[2]['status']['armed'])
-        self.assertTrue(partitions[3]['status']['exit_delay'])
-        self.assertFalse(partitions[3]['status']['entry_delay'])
-        self.assertFalse(partitions[4]['status']['ready'])
+        # Arming countdown (not_used2/3 unset, alpha has "May Exit Now")
+        self.client.process_data("%00,01,0008,01,00,ARMED AWAY May Exit Now$")
 
-    def test_exit_delay_after_arming_is_an_entry_delay(self):
-        self.client.handle_partition_state_change('%02', '05' + '00' * 7)
-        self.client.handle_partition_state_change('%02', '07' + '00' * 7)
-        status = self.panel.alarm_state['partition'][1]['status']
-        self.assertTrue(status['entry_delay'])
-        self.assertFalse(status['exit_delay'])
+        # Non-numeric user_zone_field
+        self.client.process_data("%00,01,0008,XX,00,SOME STATUS$")
 
-    def test_realtime_cid_event_is_passed_to_the_callback(self):
+        # Zone fault (notready: ready=0, flags=0x0008) on zone 5
+        self.client.process_data("%00,01,0008,05,00,FAULT 05 FRONT DOOR$")
+        self.assertTrue(self.panel.alarm_state["zone"][5]["status"]["open"])
+        self.assertGreater(self.panel.alarm_state["zone"][5]["last_fault"], 0)
+
+        # Battery report on zone 6 (low_battery bit 0x0200) and tamper on zone 7 (0x0080)
+        self.client.process_data("%00,01,0208,06,00,LO BAT 06$")
+        self.client.process_data("%00,01,0088,07,00,CHECK 07$")
+
+        # Bypassed zone 8 (bypass bit 0x0010 + BYPAS in alpha)
+        self.client.process_data("%00,01,0018,08,00,BYPAS 08$")
+        self.assertTrue(self.panel.alarm_state["zone"][8]["bypassed"])
+
+        # Push enough updates for zone 9 so older zone 5 timer exceeds max_timer and closes
+        for _ in range(15):
+            self.client.process_data("%00,01,0008,09,00,FAULT 09$")
+        self.assertFalse(self.panel.alarm_state["zone"][5]["status"]["open"])
+
+        # Transition from not-ready + bypass to ready + no-bypass clears active zone timers
+        self.panel.alarm_state["partition"][1]["status"]["ready"] = False
+        self.panel.alarm_state["partition"][1]["status"]["armed_bypass"] = True
+        self.client.process_data("%00,01,1008,00,00,****DISARMED****  Ready to Arm  $")
+        self.assertFalse(self.panel.alarm_state["zone"][9]["status"]["open"])
+
+    async def test_get_partition_state_and_zone_report_type_branches(self):
+        f = IconLED_Flags()
+        f.alarm = 1
+        self.assertEqual(HoneywellClient.get_partition_state(f, ""), "alarm")
+        self.assertEqual(HoneywellClient.get_zone_report_type(f, ""), "alarm")
+
+        f = IconLED_Flags()
+        f.alarm_in_memory = 1
+        self.assertEqual(HoneywellClient.get_partition_state(f, ""), "alarmcleared")
+        self.assertEqual(HoneywellClient.get_zone_report_type(f, ""), "alarmcleared")
+
+        f = IconLED_Flags()
+        self.assertEqual(HoneywellClient.get_partition_state(f, "You may exit now"), "arming")
+        self.assertEqual(HoneywellClient.get_partition_state(f, "May Exit Now"), "arming")
+
+        f = IconLED_Flags()
+        f.armed_stay = 1
+        f.armed_zero_entry_delay = 1
+        self.assertEqual(HoneywellClient.get_partition_state(f, ""), "armedinstant")
+
+        f = IconLED_Flags()
+        f.armed_away = 1
+        f.armed_zero_entry_delay = 1
+        self.assertEqual(HoneywellClient.get_partition_state(f, ""), "armedmax")
+
+        f = IconLED_Flags()
+        f.armed_stay = 1
+        self.assertEqual(HoneywellClient.get_partition_state(f, ""), "armedstay")
+
+        f = IconLED_Flags()
+        f.armed_away = 1
+        self.assertEqual(HoneywellClient.get_partition_state(f, ""), "armedaway")
+
+        f = IconLED_Flags()
+        f.ready = 1
+        self.assertEqual(HoneywellClient.get_partition_state(f, ""), "ready")
+        self.assertEqual(HoneywellClient.get_zone_report_type(f, ""), "unknown")
+
+        f = IconLED_Flags()
+        self.assertEqual(HoneywellClient.get_partition_state(f, ""), "notready")
+        self.assertEqual(HoneywellClient.get_zone_report_type(f, ""), "notready")
+
+    async def test_zone_partition_cid_and_zone_timer_dump(self):
+        self.assertIsNone(self.client.handle_zone_state_change("%01", ""))
+        self.assertIsNone(self.client.handle_partition_state_change("%02", ""))
+
+        # CID disarm (1) and arm (3) events
         events = []
         self.panel.callback_realtime_cid_event = events.append
-        self.client.data_received(b'%03,1401010010$\r\n')
-        self.assertEqual(len(events), 1)
-        self.assertEqual(events[0]['type'], 'user')
+        self.client.process_data("%03,140101010$")
+        self.client.process_data("%03,340101022$")
+        self.assertEqual(len(events), 2)
+        self.assertEqual(
+            self.panel.alarm_state["partition"][1]["status"]["last_disarmed_by_user"], 10
+        )
+        self.assertEqual(self.panel.alarm_state["partition"][1]["status"]["last_armed_by_user"], 22)
 
-    def test_zone_timer_dump_updates_last_fault(self):
-        self.client.data_received(f'%FF,{zone_dump(10, 300)}$\r\n'.encode('ascii'))
-        zones = self.panel.alarm_state['zone']
-        self.assertTrue(zones[1]['status']['open'])
-        self.assertEqual(zones[1]['last_fault'], 10)
-        self.assertFalse(zones[2]['status']['open'])
-        self.assertEqual(zones[2]['last_fault'], 300)
+        # Zone timer dump: zone 1 open (2 ticks <= 3), zone 2 closed (60 ticks),
+        # zone 3 explicitly updated recently so current state is honored
+        self.panel._zoneTimerInterval = 20
+        self.panel.alarm_state["zone"][3]["updated"] = time.time()
+        self.panel.alarm_state["zone"][3]["status"]["open"] = True
+        self.client.process_data(f"%FF,{zone_dump(2, 60, 100)}$")
+        zones = self.panel.alarm_state["zone"]
+        self.assertTrue(zones[1]["status"]["open"])
+        self.assertFalse(zones[2]["status"]["open"])
+        self.assertTrue(zones[3]["status"]["open"])
 
 
 class DSCCommands(ClientTestCase):
-    panel_type = 'DSC'
+    panel_type = PANEL_TYPE_DSC
     client_class = DSCClient
 
-    def test_checksum_is_the_low_byte_of_the_character_sum(self):
-        self.assertEqual(self.client.get_checksum('000', ''), '90')
-        self.assertEqual(self.client.to_chars('A1'), [65, 49])
+    async def test_detect_checksum_and_to_chars(self):
+        self.assertTrue(DSCClient.detect("5053CD"))
+        self.assertFalse(DSCClient.detect("Login:"))
+        self.assertEqual(DSCClient.get_checksum("000", ""), "90")
+        self.assertEqual(DSCClient.to_chars("A1"), [65, 49])
 
-    def test_arm_disarm_and_outputs(self):
+    async def test_arm_disarm_outputs_panic_bypass_chime_and_keypresses(self):
         cases = [
-            ('arm_stay_partition', ('1234', 1), '031', '1'),
-            ('arm_away_partition', ('1234', 1), '030', '1'),
-            ('arm_max_partition', ('1234', 2), '032', '2'),
-            ('arm_night_partition', ('1234', 2), '032', '2'),
-            ('disarm_partition', ('1234', 1), '040', '11234'),
-            ('command_output', ('1234', 1, 3), '020', '13'),
+            ("arm_stay_partition", ("1234", 1), "031", "1", "1234"),
+            ("arm_away_partition", ("1234", 1), "030", "1", "1234"),
+            ("arm_max_partition", ("1234", 2), "032", "2", "1234"),
+            ("arm_night_partition", ("1234", 2), "032", "2", "1234"),
+            ("disarm_partition", ("1234", 1), "040", "11234", "1234"),
+            ("command_output", ("1234", 1, 3), "020", "13", "1234"),
+            ("panic_alarm", ("Ambulance",), "060", "2", None),
+            ("keypresses_to_partition", (1, "1234567"), "071", "1123456", None),
+            ("bypass_zone", (5, 1, True), "071", "1*105#", None),
+            ("toggle_chime", ("1234",), "071", "1*4", None),
         ]
-        for method, args, code, data in cases:
+        for method, args, code, data, cached in cases:
             with self.subTest(method=method):
-                self.transport.written.clear()
-                getattr(self.client, method)(*args)
-                self.assertEqual(self.transport.written, [dsc_frame(code, data)])
-                self.assertEqual(self.client._cachedCode, '1234')
+                self.writer.written.clear()
+                self.client._shutdown = False
+                await self.run_queued_command(getattr(self.client, method)(*args))
+                self.assertEqual(self.writer.written, [dsc_frame(code, data)])
+                self.assertEqual(self.client._cachedCode, cached)
 
-    def test_panic_and_keypresses(self):
-        self.client.panic_alarm('Ambulance')
-        self.client.keypresses_to_partition(1, '1234567')
-        self.client.dump_zone_timers()
-        self.assertEqual(self.transport.written,
-                         [dsc_frame('060', '2'), dsc_frame('071', '1123456'), dsc_frame('008')])
+    async def test_send_code_with_and_without_cached_code(self):
+        self.client._cachedCode = "4321"
+        self.client.create_internal_task(self.client.process_command_queue(), name="proc")
+        wrote = asyncio.Event()
 
-    def test_code_request_sends_the_cached_code_once(self):
-        self.client.arm_away_partition('4321', 1)
-        self.transport.written.clear()
-        self.client.data_received(dsc_frame('900', '1'))
-        self.assertEqual(self.transport.written, [dsc_frame('200', '4321')])
+        def on_write(_raw):
+            wrote.set()
+            self.client.command_succeeded("200")
+
+        self.writer._on_write = on_write
+        self.client.process_data(dsc_line("900", "1"))
+        await asyncio.wait_for(wrote.wait(), 2)
+        self.assertEqual(self.writer.written, [dsc_frame("200", "4321")])
         self.assertIsNone(self.client._cachedCode)
-        with self.assertLogs('pyenvisalink.dsc_client', 'ERROR'):
-            self.client.data_received(dsc_frame('900', '1'))
+
+        with self.assertLogs("pyenvisalink.dsc_client", "ERROR"):
+            await self.client.send_code()
 
 
 class DSCSession(ClientTestCase):
-    panel_type = 'DSC'
+    panel_type = PANEL_TYPE_DSC
     client_class = DSCClient
+    zone_bypass_enabled = True
 
-    def test_login_success_sets_the_time_and_asks_for_status(self):
-        with mock.patch('pyenvisalink.dsc_client.datetime') as clock:
-            clock.datetime.now.return_value.strftime.return_value = '1230122726'
-            self.client.data_received(dsc_frame('505', '1'))
+    async def test_login_success_and_complete_login(self):
+        self.client.create_internal_task(self.client.process_command_queue(), name="proc")
+        done = asyncio.Event()
+
+        def on_write(raw):
+            cmd = raw.decode("ascii")[:3]
+            self.client.command_succeeded(cmd)
+            if len(self.writer.written) == 2:
+                done.set()
+
+        self.writer._on_write = on_write
+        with mock.patch("pyenvisalink.dsc_client.datetime") as clock:
+            clock.datetime.now.return_value.strftime.return_value = "1230122726"
+            self.client.process_data(dsc_line("505", "1"))
+            await asyncio.wait_for(done.wait(), 2)
+
         self.assertTrue(self.client._loggedin)
-        self.assertEqual(self.transport.written, [dsc_frame('010', '1230122726'), dsc_frame('001')])
+        self.assertEqual(self.writer.written, [dsc_frame("010", "1230122726"), dsc_frame("001")])
 
-    def test_login_failure_stops_the_client(self):
-        with self.assertLogs('pyenvisalink.envisalink_base_client', 'ERROR'):
-            self.client.data_received(dsc_frame('505', '0'))
-        self.assertTrue(self.client._shutdown)
+    async def test_login_failure_and_login_timeout_disconnect(self):
+        with self.assertLogs("pyenvisalink.envisalink_base_client", "ERROR"):
+            self.client.process_data(dsc_line("505", "0"))
+        self.assertFalse(self.client._loggedin)
+        self.assertTrue(self.client._loginEvent.is_set())
 
-    def test_timestamped_lines_are_parsed(self):
-        cmd = self.client.parseHandler('12:34:56 ' + dsc_frame('609', '003').decode('ascii').strip())
-        self.assertEqual(cmd, {'code': '609', 'data': '003', 'handler': 'handle_zone_state_change',
-                               'callback': 'callback_zone_state_change'})
-        self.assertEqual(self.client.parseHandler(''), {})
+        # queue_login_response disconnects if login times out
+        self.panel._connectionTimeout = 0.01
+        self.client.create_internal_task(self.client.process_command_queue(), name="proc")
+        self.writer._on_write = lambda _raw: self.client.command_succeeded("005")
+        await self.client.queue_login_response()
+        self.assertTrue(self.writer.closed)
 
-    def test_poll_ack_and_checksum_error(self):
-        polls = []
-        self.panel.callback_poll_response = polls.append
-        self.client.data_received(dsc_frame('500', '000'))
-        self.assertEqual(polls, [None])
-        with self.assertLogs('pyenvisalink.dsc_client', 'ERROR'):
-            self.client.data_received(dsc_frame('501'))
+    async def test_timestamped_lines_and_command_responses(self):
+        cmd = self.client.parseHandler("12:34:56 " + dsc_line("609", "003"))
+        self.assertEqual(
+            cmd,
+            {
+                "code": "609",
+                "data": "003",
+                "handler": "handle_zone_state_change",
+                "state_change": True,
+            },
+        )
+        self.assertEqual(self.client.parseHandler(""), {})
+        self.assertEqual(self.client.parseHandler(dsc_line("999", ""))["code"], "999")
 
-    def test_bad_zone_and_partition_data_is_logged(self):
-        with self.assertLogs('pyenvisalink.dsc_client', 'ERROR') as logs:
-            self.assertIsNone(self.client.handle_zone_state_change('609', 'x1'))
-            self.assertIsNone(self.client.handle_partition_state_change('652', 'x'))
-            self.assertIsNone(self.client.handle_partition_state_change('650', 'x'))
-        self.assertEqual(len(logs.output), 3)
+        # 500 ack, 501 checksum retry, 502 retryable/non-retryable/unknown
+        op = self.client.Operation("000", "", None, "")
+        op.state = self.client.Operation.State.SENT
+        self.client._commandQueue = [op]
+        self.client.process_data(dsc_line("500", "000"))
+        self.assertEqual(op.state, self.client.Operation.State.SUCCEEDED)
 
-    def test_armed_mode_and_ready(self):
-        self.assertEqual(self.client.handle_partition_state_change('652', '11'), 1)
-        status = self.panel.alarm_state['partition'][1]['status']
-        self.assertTrue(status['armed_stay'])
-        self.assertEqual(status['alpha'], 'Arm Stay')
-        self.assertEqual(self.client.handle_partition_state_change('650', '2'), 2)
-        self.assertTrue(self.panel.alarm_state['partition'][2]['status']['ready'])
+        op.state = self.client.Operation.State.SENT
+        with self.assertLogs("pyenvisalink.dsc_client", "ERROR"):
+            self.client.process_data(dsc_line("501"))
+        self.assertEqual(op.state, self.client.Operation.State.RETRY)
 
-    def test_armed_and_disarmed_by_user(self):
-        self.client.handle_partition_state_change('700', '10042')
-        self.client.handle_partition_state_change('750', '10007')
-        status = self.panel.alarm_state['partition'][1]['status']
-        self.assertEqual(status['last_armed_by_user'], 42)
-        self.assertEqual(status['last_disarmed_by_user'], 7)
+        op.state = self.client.Operation.State.SENT
+        with self.assertLogs("pyenvisalink.dsc_client", "WARNING"):
+            self.client.process_data(dsc_line("502", "001"))
+        self.assertEqual(op.state, self.client.Operation.State.RETRY)
 
-    def test_general_updates_apply_to_every_partition(self):
-        self.client.data_received(dsc_frame('802'))
-        for partition in self.panel.alarm_state['partition'].values():
-            self.assertFalse(partition['status']['ac_present'])
-            self.assertEqual(partition['status']['alpha'], 'AC Power Lost')
+        op.state = self.client.Operation.State.SENT
+        with self.assertLogs("pyenvisalink.dsc_client", "ERROR"):
+            self.client.process_data(dsc_line("502", "020"))
+        self.assertEqual(op.state, self.client.Operation.State.FAILED)
 
-    def test_verbose_trouble_lists_the_set_bits(self):
-        self.client.handle_keypad_update('849', '03')
-        status = self.panel.alarm_state['partition'][3]['status']
-        self.assertEqual(status['alpha'], 'Service is Required, AC Power Lost')
-        self.assertFalse(status['ac_present'])
-        self.client.handle_keypad_update('849', '04')
-        self.assertTrue(status['ac_present'])
-        self.assertEqual(status['alpha'], 'Telephone Line Fault')
+        op.state = self.client.Operation.State.SENT
+        with self.assertLogs("pyenvisalink.dsc_client", "ERROR"):
+            self.client.process_data(dsc_line("502", "999"))
+        self.assertEqual(op.state, self.client.Operation.State.FAILED)
+
+    async def test_zone_partition_keypad_bypass_led_and_pgm(self):
+        with self.assertLogs("pyenvisalink.dsc_client", "ERROR") as logs:
+            self.assertIsNone(self.client.handle_zone_state_change("609", "x1"))
+            self.assertIsNone(self.client.handle_partition_state_change("652", "x"))
+            self.assertIsNone(self.client.handle_partition_state_change("650", "x"))
+            self.assertIsNone(self.client.handle_command_output_pressed("912", "x"))
+        self.assertEqual(len(logs.output), 4)
+
+        self.assertEqual(
+            self.client.handle_partition_state_change("652", "11"), {STATE_CHANGE_PARTITION: [1]}
+        )
+        self.assertEqual(
+            self.client.handle_partition_state_change("650", "2"), {STATE_CHANGE_PARTITION: [2]}
+        )
+        self.client.handle_partition_state_change("700", "10042")
+        self.client.handle_partition_state_change("750", "10007")
+        p1 = self.panel.alarm_state["partition"][1]["status"]
+        self.assertEqual(p1["last_armed_by_user"], 42)
+        self.assertEqual(p1["last_disarmed_by_user"], 7)
+
+        # 654 alarm alpha variants: Alarm, Fire Alarm, Panic Alarm
+        self.client.handle_partition_state_change("654", "1")
+        self.assertEqual(p1["alpha"], "Alarm")
+        p1["fire"] = True
+        self.client.handle_partition_state_change("654", "1")
+        self.assertEqual(p1["alpha"], "Fire Alarm")
+        p1["fire"] = False
+        p1["panic"] = True
+        self.client.handle_partition_state_change("654", "1")
+        self.assertEqual(p1["alpha"], "Panic Alarm")
+
+        # Zone bypass update (valid + invalid length + disabled)
+        res = self.client.handle_zone_bypass_update("616", "05" + "00" * 7)
+        self.assertEqual(res, {STATE_CHANGE_ZONE_BYPASS: [1, 3]})
+        self.assertTrue(self.panel.alarm_state["zone"][1]["bypassed"])
+        with self.assertLogs("pyenvisalink.dsc_client", "ERROR"):
+            self.assertIsNone(self.client.handle_zone_bypass_update("616", "short"))
+
+        # 655 disarm clears bypassed zones and returns zone_bypass updates
+        disarm_res = self.client.handle_partition_state_change("655", "1")
+        self.assertEqual(disarm_res[STATE_CHANGE_ZONE_BYPASS], [1, 3])
+        self.assertFalse(self.panel.alarm_state["zone"][1]["bypassed"])
+
+        self.panel._zoneBypassEnabled = False
+        self.assertIsNone(self.client.handle_zone_bypass_update("616", "05" + "00" * 7))
+        self.panel._zoneBypassEnabled = True
+
+        # Keypad general & verbose trouble
+        self.client.process_data(dsc_line("802"))
+        self.assertFalse(self.panel.alarm_state["partition"][1]["status"]["ac_present"])
+        self.client.handle_keypad_update("849", "03")
+        self.assertEqual(
+            self.panel.alarm_state["partition"][3]["status"]["alpha"],
+            "Service is Required, AC Power Lost",
+        )
+        self.client.handle_keypad_update("849", "04")
+        self.assertTrue(self.panel.alarm_state["partition"][3]["status"]["ac_present"])
+
+        # LED state + flash state (invalid length + initial bypass dump trigger)
+        self.assertIsNone(self.client.handle_keypad_led_state_update("510", "1"))
+        self.client.create_internal_task(self.client.process_command_queue(), name="proc")
+        wrote = asyncio.Event()
+        self.writer._on_write = lambda _raw: (wrote.set(), self.client.command_succeeded("071"))
+        # 0x4D = ready (0x01) | memory (0x04) | bypass (0x08) | fire (0x40)
+        self.client.handle_keypad_led_flash_state_update("511", "4D")
+        await asyncio.wait_for(wrote.wait(), 2)
+        self.assertEqual(self.writer.written, [dsc_frame("071", "1*1#")])
+        self.assertTrue(self.panel.alarm_state["partition"][1]["status"]["alarm_fire_zone"])
+        self.assertTrue(self.panel.alarm_state["partition"][1]["status"]["alarm_in_memory"])
+        self.assertEqual(
+            str(self.client.parseHandler(dsc_line("505", "2"))["handler"]), "handle_login_timeout"
+        )
+
+        # PGM command output pressed & zone dump check
+        pgm_res = self.client.handle_command_output_pressed("912", "12")
+        self.assertEqual(pgm_res, {STATE_CHANGE_KEYPAD: [1]})
+        self.assertIn("pgm_2_last_triggered", self.panel.alarm_state["partition"][1]["status"])
+        self.assertTrue(self.client.is_zone_open_from_zonedump(1, 0))
+        self.assertFalse(self.client.is_zone_open_from_zonedump(1, 1))
 
 
-class Connection(unittest.TestCase):
-    def setUp(self):
-        self.loop = asyncio.new_event_loop()
-        self.panel = EnvisalinkAlarmPanel('127.0.0.1', panelType='HONEYWELL', eventLoop=self.loop,
-                                          keepAliveInterval=0, zoneTimerInterval=0, connectionTimeout=5)
-        self.client = HoneywellClient(self.panel, self.loop)
+class UnoProtocol(ClientTestCase):
+    panel_type = PANEL_TYPE_UNO
+    client_class = UnoClient
 
-    def tearDown(self):
-        self.client._shutdown = True
-        for task in list(self.client._background_tasks):
-            task.cancel()
-        self.loop.run_until_complete(asyncio.sleep(0))
-        self.loop.close()
+    async def test_login_and_commands(self):
+        self.client.create_internal_task(self.client.process_command_queue(), name="proc")
+        done = asyncio.Event()
 
-    def test_connects_and_logs_in_over_tcp(self):
+        def on_write(raw):
+            code = raw.decode("ascii")[1:3]
+            self.client.command_succeeded(code)
+            if len(self.writer.written) == 2:
+                done.set()
+
+        self.writer._on_write = on_write
+        self.client.process_data("OK")
+        await asyncio.wait_for(done.wait(), 2)
+        self.assertEqual(sent(self.writer), ["^0D,$\r\n", "^0C,$\r\n"])
+
+        cases = [
+            ("arm_stay_partition", ("1234", 1), "^08,1$\r\n"),
+            ("arm_away_partition", ("1234", 1), "^09,1$\r\n"),
+            ("disarm_partition", ("1234", 1), "^12,1,1234$\r\n"),
+            ("panic_alarm", ("Fire",), "^11,1,0$\r\n"),
+            ("bypass_zone", (5, 1, True), "^04,005$\r\n"),
+            ("bypass_zone", (5, 1, False), "^05,005$\r\n"),
+        ]
+        for method, args, expected in cases:
+            with self.subTest(method=method, args=args):
+                self.writer.written.clear()
+                self.client._shutdown = False
+                await self.run_queued_command(getattr(self.client, method)(*args))
+                self.assertEqual(sent(self.writer), [expected])
+
+        for name, args in (
+            ("arm_max_partition", ("1234", 1)),
+            ("arm_night_partition", ("1234", 1)),
+            ("toggle_chime", ("1234",)),
+        ):
+            with self.assertRaises(NotImplementedError):
+                await getattr(self.client, name)(*args)
+
+    async def test_uno_handlers(self):
+        self.assertIsNone(self.client.handle_keypad_update("%00", ""))
+
+        # Zone state change bitfield (%01): zone 1 and 3 faulted (0x05)
+        res = self.client.handle_zone_state_change("%01", "05")
+        self.assertEqual(res, {STATE_CHANGE_ZONE: [1, 2, 3, 4, 5, 6, 7, 8]})
+        self.assertTrue(self.panel.alarm_state["zone"][1]["status"]["open"])
+        self.assertFalse(self.panel.alarm_state["zone"][2]["status"]["open"])
+        self.assertTrue(self.panel.alarm_state["zone"][3]["status"]["open"])
+
+        # Partition state change (%02): ready, armed_stay, exit_delay, unrecognized, not_used
+        with self.assertLogs("pyenvisalink.uno_client", "WARNING"):
+            p_res = self.client.handle_partition_state_change("%02", "010408ZZ00000000")
+        self.assertEqual(p_res, {STATE_CHANGE_PARTITION: [1, 2, 3]})
+        self.assertTrue(self.panel.alarm_state["partition"][1]["status"]["ready"])
+        self.assertTrue(self.panel.alarm_state["partition"][3]["status"]["exit_delay"])
+        self.assertFalse(self.panel.alarm_state["partition"][3]["status"]["entry_delay"])
+
+        # ENTRY_DELAY
+        self.client.handle_partition_state_change("%02", "0C" + "00" * 7)
+        self.assertTrue(self.panel.alarm_state["partition"][1]["status"]["entry_delay"])
+
+        # Zone bypass update (%04)
+        b_res = self.client.handle_zone_bypass_update("%04", "03")
+        self.assertTrue(self.panel.alarm_state["zone"][1]["bypassed"])
+        self.assertTrue(self.panel.alarm_state["zone"][2]["bypassed"])
+        self.assertIn(1, b_res[STATE_CHANGE_ZONE_BYPASS])
+
+        # Host information report (%05)
+        self.assertIsNone(self.client.handle_host_information_report("%05", "010203040506,UNO,1.0"))
+
+        # Partition trouble state change (%06): 0x63 sets service_required, ac_failure, bat, bell
+        t_res = self.client.handle_partition_trouble_state_change("%06", "63" + "00" * 7)
+        self.assertEqual(len(t_res[STATE_CHANGE_PARTITION]), 8)
+        st = self.panel.alarm_state["partition"][1]["status"]
+        self.assertTrue(st["trouble"])
+        self.assertFalse(st["ac_present"])
+        self.assertTrue(st["bat_trouble"])
+        self.assertTrue(st["bell_trouble"])
+
+
+class ConnectionAndCommandQueue(unittest.IsolatedAsyncioTestCase):
+    async def test_connects_logs_in_and_stops_over_tcp(self):
         received = []
-        state = {}
         logged_in = asyncio.Event()
-        self.panel.callback_login_success = lambda _data: logged_in.set()
 
         async def envisalink(reader, writer):
-            writer.write(b'Login:\r\n')
-            received.append(await reader.readline())
-            writer.write(b'OK\r\n')
+            writer.write(b"Login:\r\n")
             await writer.drain()
-            # Hold the connection until the client hangs up, then close our side, so the
-            # server can finish closing (Server.wait_closed waits for its connections).
+            received.append(await reader.readline())
+            writer.write(b"OK\r\n")
+            await writer.drain()
             await reader.read()
             writer.close()
             await writer.wait_closed()
 
-        async def scenario():
-            server = await asyncio.start_server(envisalink, '127.0.0.1', 0)
-            self.panel._port = server.sockets[0].getsockname()[1]
-            async with server:
-                await self.client.connect()
-                await asyncio.wait_for(logged_in.wait(), 5)
-                state['logged_in'] = self.client._loggedin
-                self.client._shutdown = True
-                self.client.disconnect()
-                await asyncio.sleep(0)
+        server = await asyncio.start_server(envisalink, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        panel = EnvisalinkAlarmPanel(
+            "127.0.0.1",
+            port=port,
+            keepAliveInterval=1,
+            zoneTimerInterval=1,
+            connectionTimeout=5,
+        )
+        panel.panel_type = PANEL_TYPE_HONEYWELL
+        panel.callback_login_success = logged_in.set
 
-        self.loop.run_until_complete(scenario())
-        self.assertEqual(received, [b'user\r\n'])
-        self.assertTrue(state['logged_in'])
-        self.assertFalse(self.client._loggedin)
+        async with server:
+            result = await panel.start()
+            self.assertEqual(result, EnvisalinkAlarmPanel.ConnectionResult.SUCCESS)
+            await asyncio.wait_for(logged_in.wait(), 2)
+            self.assertTrue(panel.is_online())
+            await panel.stop()
 
-    def test_start_on_a_given_loop_schedules_the_tasks(self):
-        self.panel._zoneTimerInterval = 1
-        with mock.patch.object(HoneywellClient, 'connect', new=mock.Mock(return_value=asyncio.sleep(0))), \
-                mock.patch.object(HoneywellClient, 'keep_alive', new=mock.Mock(return_value=asyncio.sleep(0))), \
-                mock.patch.object(HoneywellClient, 'periodic_zone_timer_dump',
-                                  new=mock.Mock(return_value=asyncio.sleep(0))):
-            self.client.start()
-            self.assertEqual(len(self.client._background_tasks), 3)
-            self.loop.run_until_complete(asyncio.sleep(0))
-        with self.assertLogs('pyenvisalink.envisalink_base_client', 'INFO') as logs:
-            self.client.stop()
-        self.assertTrue(self.client._shutdown)
-        self.assertIn('An event loop was given to us', logs.output[0])
+        self.assertEqual(received, [b"user\r\n"])
+        self.assertFalse(panel.is_online())
 
-    def test_own_loop_runs_until_stopped(self):
-        client = HoneywellClient(self.panel, None)
-        self.assertTrue(client._ownLoop)
+    async def test_command_queue_retry_timeout_mismatch_and_errors(self):
+        panel = EnvisalinkAlarmPanel("127.0.0.1", commandTimeout=0.05)
+        panel.panel_type = PANEL_TYPE_HONEYWELL
+        panel._syncConnect = asyncio.get_running_loop().create_future()
+        client = HoneywellClient(panel)
+        writer = FakeWriter()
+        client._writer = writer
 
-        async def connect():
-            client.stop()
+        # command_succeeded / command_failed on empty queue
+        with self.assertLogs("pyenvisalink.envisalink_base_client", "ERROR"):
+            client.command_succeeded("00")
+            client.command_failed(retry=False)
 
-        async def idle():
-            return None
+        # command_succeeded mismatch and command_failed when QUEUED (not SENT)
+        op = client.Operation("00", "", None, "")
+        client._commandQueue = [op]
+        with self.assertLogs("pyenvisalink.envisalink_base_client", "ERROR"):
+            client.command_succeeded("99")
+            client.command_failed(retry=False)
 
-        with mock.patch.object(client, 'connect', connect), mock.patch.object(client, 'keep_alive', idle):
-            client.start()
-        self.assertTrue(client._eventLoop.is_closed())
-        self.assertTrue(client._shutdown)
+        # Retry backoff -> eventually exceeds command_timeout and fails
+        op.state = client.Operation.State.SENT
+        op.retryDelay = 0.01
+        with self.assertLogs("pyenvisalink.envisalink_base_client", "WARNING"):
+            client.command_failed(retry=True)
+        self.assertEqual(op.state, client.Operation.State.RETRY)
 
-    def test_lost_connection_reconnects_unless_shutting_down(self):
-        self.client._loggedin = True
-        with mock.patch.object(self.client, 'reconnect', new=mock.Mock(return_value=asyncio.sleep(0))) as reconnect:
-            with self.assertLogs('pyenvisalink.envisalink_base_client', 'ERROR'):
-                self.client.connection_lost(None)
-            reconnect.assert_called_once_with(30)
-            self.assertFalse(self.client._loggedin)
-            self.client._shutdown = True
-            self.client.connection_lost(None)
-            reconnect.assert_called_once_with(30)
-            self.loop.run_until_complete(asyncio.sleep(0))
+        op.state = client.Operation.State.SENT
+        op.retryDelay = 0.03
+        with self.assertLogs("pyenvisalink.envisalink_base_client", "ERROR"):
+            client.command_failed(retry=True)
+        self.assertEqual(op.state, client.Operation.State.FAILED)
 
-    def test_reconnect_closes_waits_and_connects(self):
-        transport = FakeTransport()
-        self.client.connection_made(transport)
-        calls = []
+        # Process command queue: retry timing, send_command exception, and response timeout
+        client._commandQueue = []
+        proc = asyncio.create_task(client.process_command_queue())
+        try:
+            with (
+                mock.patch.object(client, "send_command", side_effect=RuntimeError("send boom")),
+                self.assertLogs("pyenvisalink.envisalink_base_client", "ERROR"),
+            ):
+                ok = await asyncio.wait_for(client.queue_command("00", ""), 2)
+            self.assertFalse(ok)
 
-        async def connect():
-            calls.append('connect')
+            # Retry then succeed
+            attempts = []
 
-        with mock.patch.object(self.client, 'connect', connect):
-            self.loop.run_until_complete(self.client.reconnect(0))
-        self.assertTrue(transport.closed)
-        self.assertEqual(calls, ['connect'])
+            async def flaky_send(cmd, data, logData=None):
+                attempts.append(cmd)
+                if len(attempts) == 1:
+                    client._commandQueue[0].retryDelay = 0.005
+                    client.command_failed(retry=True)
+                else:
+                    client.command_succeeded(cmd)
 
-    def test_failed_write_schedules_a_reconnect(self):
-        class BrokenTransport(FakeTransport):
-            def write(self, data):
-                raise RuntimeError('closed')
+            with (
+                mock.patch.object(client, "send_command", side_effect=flaky_send),
+                self.assertLogs("pyenvisalink.envisalink_base_client", "WARNING"),
+            ):
+                ok2 = await asyncio.wait_for(client.queue_command("00", ""), 2)
+            self.assertTrue(ok2)
+            self.assertEqual(len(attempts), 2)
 
-        self.client.connection_made(BrokenTransport())
-        self.client._loggedin = True
-        with mock.patch.object(self.client, 'reconnect', new=mock.Mock(return_value=asyncio.sleep(0))) as reconnect:
-            with self.assertLogs('pyenvisalink.envisalink_base_client', 'ERROR'):
-                self.client.send_data('^00,$')
-            reconnect.assert_called_once_with(30)
-            self.loop.run_until_complete(asyncio.sleep(0))
-        self.assertFalse(self.client._loggedin)
+            # Timeout waiting for response disconnects
+            with (
+                mock.patch.object(client, "send_command", new=mock.AsyncMock()),
+                self.assertLogs("pyenvisalink.envisalink_base_client", "ERROR"),
+            ):
+                ok3 = await asyncio.wait_for(client.queue_command("00", ""), 2)
+            self.assertFalse(ok3)
+            self.assertTrue(writer.closed)
+        finally:
+            client._shutdown = True
+            client._commandEvent.set()
+            await asyncio.wait_for(proc, 2)
 
-    def test_connect_failure_after_stop_does_not_reconnect(self):
-        self.client._shutdown = True
-        self.client.handle_connect_failure()
-        self.assertEqual(self.client._background_tasks, set())
+    async def test_send_data_disconnect_scrubbing_and_callbacks(self):
+        panel = EnvisalinkAlarmPanel("127.0.0.1", password="secret")
+        panel.panel_type = PANEL_TYPE_HONEYWELL
+        panel._syncConnect = asyncio.get_running_loop().create_future()
+        client = HoneywellClient(panel)
 
-    def test_empty_data_is_ignored(self):
-        self.client.connection_made(FakeTransport())
-        self.client.data_received(b'')
-        self.assertEqual(self.client._transport.written, [])
+        # send_data when not connected
+        await client.send_data("secret")
+
+        # disconnect when already disconnected
+        await client.disconnect()
+
+        # send_data write failure triggers disconnect; disconnect handles writer.close exception
+        class BadWriter(FakeWriter):
+            def close(self):
+                raise RuntimeError("close fail")
+
+        client._writer = BadWriter(fail_on_write=RuntimeError("write fail"))
+        with self.assertLogs("pyenvisalink.envisalink_base_client", "ERROR"):
+            await client.send_data("^00,$")
+        self.assertIsNone(client._writer)
+
+        # scrub_sensitive_data before & after login and using queued op code
+        self.assertEqual(client.scrub_sensitive_data("pw=secret"), "pw=******")
+        client._loggedin = True
+        op = client.Operation("040", "19999", "9999", "")
+        client._commandQueue = [op]
+        self.assertEqual(client.scrub_sensitive_data("19999"), "1****")
+
+        # handle_state_change_callbacks all branches including unknown type
+        seen = []
+        panel.callback_partition_state_change = lambda v: seen.append(("p", v))
+        panel.callback_zone_state_change = lambda v: seen.append(("z", v))
+        panel.callback_zone_bypass_state_change = lambda v: seen.append(("b", v))
+        panel.callback_keypad_update = lambda v: seen.append(("k", v))
+        with self.assertLogs("pyenvisalink.envisalink_base_client", "ERROR"):
+            client.handle_state_change_callbacks(
+                {
+                    STATE_CHANGE_PARTITION: [1],
+                    STATE_CHANGE_ZONE: [2],
+                    STATE_CHANGE_ZONE_BYPASS: [3],
+                    STATE_CHANGE_KEYPAD: [4],
+                    "unknown": [5],
+                }
+            )
+        self.assertEqual(seen, [("p", [1]), ("z", [2]), ("b", [3]), ("k", [4])])
+
+    async def test_read_loop_handshake_timeout_and_incomplete_read(self):
+        panel = EnvisalinkAlarmPanel("127.0.0.1", connectionTimeout=0.0)
+        panel.panel_type = PANEL_TYPE_HONEYWELL
+        panel._syncConnect = asyncio.get_running_loop().create_future()
+        client = HoneywellClient(panel)
+        writer = FakeWriter()
+
+        reader = mock.MagicMock()
+        reader.readuntil = mock.AsyncMock(
+            side_effect=[
+                asyncio.TimeoutError(),
+                asyncio.IncompleteReadError(b"", 1),
+            ]
+        )
+
+        async def fake_connect():
+            client._reader = reader
+            client._writer = writer
+            client._connect_time = 0
+
+        orig_disconnect = client.disconnect
+
+        async def disconnect_once():
+            client._shutdown = True
+            await orig_disconnect()
+
+        with (
+            mock.patch.object(client, "connect", side_effect=fake_connect),
+            mock.patch.object(client, "disconnect", side_effect=disconnect_once),
+            self.assertLogs("pyenvisalink.envisalink_base_client", "ERROR"),
+        ):
+            await client.read_loop()
+        self.assertTrue(writer.closed)
 
 
-class AbstractClient(unittest.TestCase):
-    def test_protocol_specific_methods_must_be_overridden(self):
-        loop = asyncio.new_event_loop()
-        client = EnvisalinkClient(EnvisalinkAlarmPanel('h'), loop)
-        calls = [
-            ('send_command', ('00', '')), ('dump_zone_timers', ()), ('change_partition', (1,)),
-            ('keypresses_to_partition', (1, '1')), ('arm_stay_partition', ('1', 1)),
-            ('arm_away_partition', ('1', 1)), ('arm_max_partition', ('1', 1)), ('disarm_partition', ('1', 1)),
-            ('panic_alarm', ('Fire',)), ('command_output', ('1', 1, 1)), ('parseHandler', ('',)),
-            ('handle_login', ('', '')), ('handle_keypad_update', ('', '')), ('handle_poll_response', ('', '')),
-            ('handle_command_response', ('', '')), ('handle_zone_state_change', ('', '')),
-            ('handle_partition_state_change', ('', '')), ('handle_realtime_cid_event', ('', '')),
+class AbstractClient(unittest.IsolatedAsyncioTestCase):
+    async def test_protocol_specific_methods_must_be_overridden(self):
+        client = EnvisalinkClient(EnvisalinkAlarmPanel("h"))
+        async_calls = [
+            ("send_command", ("00", "")),
+            ("dump_zone_timers", ()),
+            ("keep_alive", ()),
+            ("change_partition", (1,)),
+            ("keypresses_to_partition", (1, "1")),
+            ("arm_stay_partition", ("1", 1)),
+            ("arm_away_partition", ("1", 1)),
+            ("arm_max_partition", ("1", 1)),
+            ("arm_night_partition", ("1", 1)),
+            ("disarm_partition", ("1", 1)),
+            ("panic_alarm", ("Fire",)),
+            ("bypass_zone", (1, 1, True)),
+            ("toggle_chime", ("1",)),
+            ("command_output", ("1", 1, 1)),
         ]
-        for name, args in calls:
+        for name, args in async_calls:
+            with self.subTest(name=name):
+                with self.assertRaises(NotImplementedError):
+                    await getattr(client, name)(*args)
+
+        sync_calls = [
+            ("parseHandler", ("",)),
+            ("handle_login", ("", "")),
+            ("handle_keypad_update", ("", "")),
+            ("handle_command_response", ("", "")),
+            ("handle_zone_state_change", ("", "")),
+            ("handle_partition_state_change", ("", "")),
+            ("handle_realtime_cid_event", ("", "")),
+            ("is_zone_open_from_zonedump", (1, 0)),
+        ]
+        for name, args in sync_calls:
             with self.subTest(name=name):
                 with self.assertRaises(NotImplementedError):
                     getattr(client, name)(*args)
-        for name in ('keep_alive', 'periodic_zone_timer_dump'):
-            with self.subTest(name=name):
-                coroutine = getattr(client, name)()
-                with self.assertRaises(NotImplementedError):
-                    loop.run_until_complete(coroutine)
-        loop.close()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()

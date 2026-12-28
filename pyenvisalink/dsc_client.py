@@ -132,6 +132,8 @@ class DSCClient(EnvisalinkClient):
                         handler = "login_success"
                     elif cmd["data"] == "0":
                         handler = "login_failure"
+                    else:
+                        raise KeyError(cmd["data"])
 
                     cmd["handler"] = "handle_%s" % handler
                 else:
@@ -194,7 +196,7 @@ class DSCClient(EnvisalinkClient):
                 retry = errorInfo["retry"]
                 msg = f"System error received for issued command: {errorInfo['msg']} ({data})"
                 if retry:
-                    _LOGGER.warn(msg)
+                    _LOGGER.warning(msg)
                 else:
                     _LOGGER.error(msg)
 
@@ -302,7 +304,7 @@ class DSCClient(EnvisalinkClient):
     def handle_keypad_update(self, code, data):
         """Handle general- non partition based info"""
         if code == "849":
-            bits = f"{int(data,16):016b}"
+            bits = f"{int(data, 16):016b}"
             trouble_description = ""
             ac_present = True
             for i in range(0, 7):

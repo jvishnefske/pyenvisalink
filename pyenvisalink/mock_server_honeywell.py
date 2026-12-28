@@ -3,8 +3,8 @@ import logging
 import re
 import time
 
-from honeywell_envisalinkdefs import Beep_Bitfield, IconLED_Bitfield
-from mock_server import MockServer
+from .honeywell_envisalinkdefs import Beep_Bitfield, IconLED_Bitfield
+from .mock_server import MockServer
 
 ARM_DELAY = 5
 
@@ -358,7 +358,7 @@ class HoneywellServer(MockServer):
                     if action:
                         await action()
                     else:
-                        log.warn(f"Unrecognized keystrokes: '{key_info['keys']}'")
+                        log.warning(f"Unrecognized keystrokes: '{key_info['keys']}'")
                     self._keystroke_buffers[partition]["keys"] = ""
                     self._keystroke_buffers[partition]["last_key_time"] = 0
 

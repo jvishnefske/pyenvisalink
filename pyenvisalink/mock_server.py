@@ -1,7 +1,7 @@
 import logging
 import time
 
-from alarm_state import AlarmState
+from .alarm_state import AlarmState
 
 log = logging.getLogger(__name__)
 

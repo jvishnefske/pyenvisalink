@@ -20,7 +20,7 @@ alarmState = AlarmState.get_initial_alarm_state(64, 8)
 def handle_keypad_update(code, data):
     """Handle general- non partition based info"""
     if code == "849":
-        bits = f"{int(data,16):016b}"
+        bits = f"{int(data, 16):016b}"
         trouble_description = ""
         ac_present = True
         print(bits)

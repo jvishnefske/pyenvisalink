@@ -1,7 +1,7 @@
 import asyncio
 import logging
 
-from mock_server import MockServer
+from .mock_server import MockServer
 
 ZONE_STATUS_ALARM = "601"
 ZONE_STATUS_ALARM_RESTORE = "602"

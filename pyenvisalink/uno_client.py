@@ -75,7 +75,7 @@ class UnoClient(HoneywellClient):
             partitionStateCode = data[currentIndex * 2 : (currentIndex * 2) + 2]
             partitionState = evl_Partition_Status_Codes.get(str(partitionStateCode))
             if not partitionState:
-                _LOGGER.warn(
+                _LOGGER.warning(
                     "Unrecognized partition state code (%s) received for partition %d",
                     str(partitionStateCode),
                     partitionNumber,
