@@ -1,6 +1,5 @@
 import logging
 import json
-import re
 from pyenvisalink.dsc_envisalinkdefs import *
 from pyenvisalink import AlarmState
 

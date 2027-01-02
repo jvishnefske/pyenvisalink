@@ -1,7 +1,7 @@
 """EnvisalinkAlarmPanel: settings, callbacks, and commands passed on to the client."""
 import asyncio
 import unittest
-from unittest import mock
+import unittest.mock as mock
 
 from pyenvisalink import DSCClient, EnvisalinkAlarmPanel, HoneywellClient
 from pyenvisalink.alarm_panel import COMMAND_ERR

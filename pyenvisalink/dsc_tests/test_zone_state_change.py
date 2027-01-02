@@ -26,6 +26,7 @@ def handle_zone_state_change(code, data):
             return zoneNumber
         else:
             _LOGGER.error("Invalid data has been passed in the zone update.")
+            return None
 
 _LOGGER.info('Alarm State before:')
 print(alarmState['zone'])
