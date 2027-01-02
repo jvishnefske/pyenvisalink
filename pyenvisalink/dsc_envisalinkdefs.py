@@ -3,6 +3,8 @@
 ##
 ## This code is under the terms of the GPL v3 license.
 
+__all__ = ['evl_Commands', 'evl_PanicTypes', 'evl_ArmModes', 'evl_ResponseTypes', 'evl_verboseTrouble']
+
 evl_Commands = {
     'KeepAlive' : '000',
     'StatusReport' : '001',

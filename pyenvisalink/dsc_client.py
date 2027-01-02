@@ -31,8 +31,11 @@ class DSCClient(EnvisalinkClient):
 
     def send_command(self, code, data):
         """Send a command in the proper honeywell format."""
-        to_send = code + data + self.get_checksum(code, data)
-        self.send_data(to_send)
+        self.send_data(self.frame_command(code, data))
+
+    def frame_command(self, code, data):
+        """code + data + checksum, as the envisalink expects a command."""
+        return code + data + self.get_checksum(code, data)
 
     def dump_zone_timers(self):
         """Send a command to dump out the zone timers."""
@@ -117,7 +120,7 @@ class DSCClient(EnvisalinkClient):
 
     def handle_login(self, code, data):
         """When the envisalink asks us for our password- send it."""
-        self.send_command(evl_Commands['Login'], self._alarmPanel.password) 
+        self.send_secret(self.frame_command(evl_Commands['Login'], self._alarmPanel.password))
 
     def handle_login_success(self, code, data):
         """Handler for when the envisalink accepts our credentials."""
@@ -149,6 +152,7 @@ class DSCClient(EnvisalinkClient):
             return zoneNumber
         else:
             _LOGGER.error("Invalid data has been passed in the zone update.")
+            return None
 
     def handle_partition_state_change(self, code, data):
         """Handle when the envisalink sends us a partition change."""
@@ -161,7 +165,8 @@ class DSCClient(EnvisalinkClient):
                 _LOGGER.debug(str.format("(partition {0}) state has updated: {1}", partitionNumber, json.dumps(evl_ArmModes[data[1]]['status'])))
                 return partitionNumber
             else:
-                _LOGGER.error("Invalid data has been passed when arming the alarm.") 
+                _LOGGER.error("Invalid data has been passed when arming the alarm.")
+                return None
         else:
             parse = re.match('^[0-9]+$', data)
             if parse:
@@ -180,6 +185,7 @@ class DSCClient(EnvisalinkClient):
                 return partitionNumber
             else:
                 _LOGGER.error("Invalid data has been passed in the parition update.")
+                return None
 
     def handle_send_code(self, code, data):
         """The DSC will, depending upon settings, challenge us with the code.  If the user passed it in, we'll send it."""

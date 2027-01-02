@@ -94,7 +94,7 @@ class HoneywellClient(EnvisalinkClient):
 
     def handle_login(self, code, data):
         """When the envisalink asks us for our password- send it."""
-        self.send_data(self._alarmPanel.password) 
+        self.send_secret(self._alarmPanel.password)
         
     def handle_command_response(self, code, data):
         """Handle the envisalink's initial response to our commands."""

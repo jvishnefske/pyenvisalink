@@ -104,6 +104,15 @@ class EnvisalinkClient(asyncio.Protocol):
     def send_data(self, data):
         """Raw data send- just make sure it's encoded properly and logged."""
         _LOGGER.debug(str.format('TX > {0}', data.encode('ascii')))
+        self.write_data(data)
+
+    def send_secret(self, data):
+        """Send data that carries the password: written like send_data, but only its length is logged."""
+        _LOGGER.debug('TX > (login, %d characters not logged)', len(data))
+        self.write_data(data)
+
+    def write_data(self, data):
+        """Write one line to the envisalink; a failed write schedules a reconnect."""
         try:
             self._transport.write((data + '\r\n').encode('ascii'))
         except RuntimeError as err:

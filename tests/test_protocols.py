@@ -1,7 +1,7 @@
 """What the Honeywell and DSC clients send, and how they read what the envisalink sends."""
 import asyncio
 import unittest
-from unittest import mock
+import unittest.mock as mock
 
 from pyenvisalink import DSCClient, EnvisalinkAlarmPanel, EnvisalinkClient, HoneywellClient
 
@@ -145,6 +145,29 @@ class HoneywellSession(ClientTestCase):
         self.assertEqual(zones[1]['last_fault'], 10)
         self.assertFalse(zones[2]['status']['open'])
         self.assertEqual(zones[2]['last_fault'], 300)
+
+
+class HoneywellPasswordStaysOutOfTheLog(ClientTestCase):
+    def test_login_prompt_writes_the_password_but_logs_only_its_length(self):
+        self.panel._password = 'Pw-7731'
+        with self.assertLogs('pyenvisalink', level='DEBUG') as logs:
+            self.client.data_received(b'Login:\r\n')
+        self.assertEqual(sent(self.transport), ['Pw-7731\r\n'])
+        self.assertEqual([line for line in logs.output if 'Pw-7731' in line], [])
+        self.assertIn('TX > (login, 7 characters not logged)', '\n'.join(logs.output))
+
+
+class DSCPasswordStaysOutOfTheLog(ClientTestCase):
+    panel_type = 'DSC'
+    client_class = DSCClient
+
+    def test_login_prompt_writes_the_password_but_logs_only_its_length(self):
+        self.panel._password = 'Pw-7731'
+        with self.assertLogs('pyenvisalink', level='DEBUG') as logs:
+            self.client.data_received(dsc_frame('505', '3'))
+        self.assertEqual(self.transport.written, [dsc_frame('005', 'Pw-7731')])
+        self.assertEqual([line for line in logs.output if 'Pw-7731' in line], [])
+        self.assertIn('TX > (login, 12 characters not logged)', '\n'.join(logs.output))
 
 
 class DSCCommands(ClientTestCase):

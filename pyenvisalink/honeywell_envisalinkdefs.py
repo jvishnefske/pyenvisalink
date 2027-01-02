@@ -3,6 +3,11 @@
 ##
 ## This code is under the terms of the GPL v3 license.
 import ctypes
+
+__all__ = ['IconLED_Bitfield', 'IconLED_Flags', 'evl_Commands', 'evl_PanicTypes', 'evl_ResponseTypes',
+           'evl_TPI_Response_Codes', 'evl_Partition_Status_Codes', 'evl_Virtual_Keypad_How_To_Beep',
+           'evl_CID_Qualifiers', 'evl_CID_Events']
+
 c_uint16 = ctypes.c_uint16
 
 class IconLED_Bitfield( ctypes.LittleEndianStructure ):

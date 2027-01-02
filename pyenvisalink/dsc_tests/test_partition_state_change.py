@@ -27,6 +27,7 @@ def handle_partition_state_change(code, data):
                 return partitionNumber
             else:
                 _LOGGER.error("Invalid data has been passed when arming the alarm.")
+                return None
         else:
             parse = re.match('^[0-9]$', data)
             if parse:
@@ -36,6 +37,7 @@ def handle_partition_state_change(code, data):
                 return partitionNumber
             else:
                 _LOGGER.error("Invalid data has been passed in the parition update.")
+                return None
 
 _LOGGER.info('Alarm State before:')
 print(alarmState['partition'])

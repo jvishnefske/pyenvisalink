@@ -3,7 +3,7 @@ import runpy
 import signal
 import unittest
 from pathlib import Path
-from unittest import mock
+import unittest.mock as mock
 
 HARNESS = Path(__file__).resolve().parent.parent / 'pyenvisalink' / 'test_harness.py'
 
